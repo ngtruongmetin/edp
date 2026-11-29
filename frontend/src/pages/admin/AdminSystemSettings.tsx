@@ -726,7 +726,7 @@ export default function AdminSystemSettings() {
                 <option value="0">Tắt</option>
               </select>
               <div className="text-xs text-slate-500">
-                Bật: chỉ tính tiết trong Sổ đầu bài khớp Thời khóa biểu. Tắt: tính tiết hợp lệ trong Sổ đầu bài, không yêu cầu khớp Thời khóa biểu. Chào cờ và SHDC luôn không tính; Thể dục vẫn tính.
+                Bật: tính tiết trong Sổ đầu bài khớp Thời khóa biểu. Tắt: tính tiết hợp lệ trong Sổ đầu bài, không yêu cầu khớp Thời khóa biểu. Chào cờ và sinh hoạt được tính; Thể dục áp dụng quy tắc riêng.
               </div>
             </label>
 

@@ -236,24 +236,6 @@ function normalizeSession(text) {
   return null
 }
 
-function isIgnoredSubject(text) {
-  const s = String(text || "")
-    .trim()
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim()
-  if (!s) return false
-  return (
-    s === "chao co" ||
-    s === "chaoco" ||
-    s === "shdc" ||
-    s === "sinh hoat" ||
-    s.startsWith("sinh hoat ")
-  )
-}
-
 function isPhysicalEducationSubject(text) {
   const subject = String(text || "")
     .normalize("NFC")
@@ -265,10 +247,6 @@ function isPhysicalEducationSubject(text) {
 function gradeFromClassName(name) {
   const g = parseInt(String(name || "").slice(0, 2), 10)
   return Number.isFinite(g) ? g : null
-}
-
-function isAutoChaoCoByRule(className, dayNum, session, periodNo) {
-  return false
 }
 
 function dayNumberFromISO(dateStr) {
@@ -349,10 +327,6 @@ function parseSoDauBaiBuffer(buf) {
       const subject = String(subjectRaw || "").trim()
       // A numeric period/score alone is not a diary lesson. Subject/content is authoritative.
       if (!subject) continue
-      if (isIgnoredSubject(subjectRaw)) {
-        continue
-      }
-
       const v = cell(sheet, `U${rowIndex}`)
       const n = toNumber(v)
       if (periodNum != null) {
@@ -890,7 +864,7 @@ router.post(
           const periodNo = Number(p.period)
           if (!session || !Number.isFinite(periodNo)) continue
           const subject = String(p.subject || "").trim()
-          if (!subject || isIgnoredSubject(subject)) continue
+          if (!subject) continue
           if (!sdbMap.has(session)) sdbMap.set(session, new Map())
           const sessionMap = sdbMap.get(session)
           if (!sessionMap.has(periodNo)) {
@@ -909,11 +883,6 @@ router.post(
             if (dayMap) {
               for (const [session, periodMap] of dayMap.entries()) {
                 for (const [periodNo, subjectTk] of periodMap.entries()) {
-                  if (isAutoChaoCoByRule(className, dayNum, session, periodNo)) {
-                    continue
-                  }
-                  if (isIgnoredSubject(subjectTk)) continue
-
                   const periodKey = `${session}\u0000${periodNo}`
                   const sdb = sdbMap.get(session)?.get(periodNo)
                   if (sdb && isPhysicalEducationSubject(sdb.subject)) {
