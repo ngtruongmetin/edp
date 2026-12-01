@@ -17,10 +17,8 @@ coverage/
 **/*.local
 backup.sql
 edp_local.sql
-edp-local-before-restore.sql
-edp-local-before-second-restore.sql
-edp-restore/
-edp-restore-new/
+edp-local-before-*.sql
+edp-restore*/
 # Logs
 *.log
 npm-debug.log*
