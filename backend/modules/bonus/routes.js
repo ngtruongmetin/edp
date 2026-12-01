@@ -1578,12 +1578,11 @@ router.get(
     db.get(
       `
         SELECT duty_class
-        FROM schedule_assignments
-        WHERE week_id=?
-          AND red_class=?
+        FROM schedule_assignments_for_date(?, (SELECT LEAST(GREATEST(?, start_date), end_date) FROM schedule_weeks WHERE id=?))
+        WHERE red_class=?
         LIMIT 1
       `,
-      [weekId, redClass],
+      [weekId, time.today(), weekId, redClass],
       (err, row) => {
         if (err) return res.status(500).json({ error: err.message })
         const dutyClass = row?.duty_class
@@ -1662,12 +1661,11 @@ router.post(
       db.get(
         `
           SELECT duty_class
-          FROM schedule_assignments
-          WHERE week_id=?
-            AND red_class=?
+          FROM schedule_assignments_for_date(?, (SELECT LEAST(GREATEST(?, start_date), end_date) FROM schedule_weeks WHERE id=?))
+          WHERE red_class=?
           LIMIT 1
         `,
-        [weekId, redClass],
+        [weekId, time.today(), weekId, redClass],
         (err, row) => {
           if (err) return res.status(500).json({ error: err.message })
           const className = row?.duty_class ? String(row.duty_class).trim() : ""
@@ -1874,20 +1872,14 @@ router.post(
       return res.status(400).json({ error: "Missing fields" })
     }
 
-    const redClass = req.session.user?.class_name
-
     db.get(
       `
         SELECT s.id, s.week_id, s.red_class, s.duty_class, s.date
         FROM duty_sessions s
-        JOIN schedule_assignments a
-          ON a.week_id = s.week_id
-         AND a.red_class = ?
-         AND a.duty_class = s.duty_class
         WHERE s.id=?
         LIMIT 1
       `,
-      [redClass, sessionId],
+      [sessionId],
       (err, session) => {
         if (err) return res.status(500).json({ error: err.message })
         if (!session) return res.status(404).json({ error: "Session not found" })

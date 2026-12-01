@@ -174,8 +174,21 @@ requireRole(["admin"]),
 
   ;(async () => {
     try {
-      const row = await get("SELECT name FROM classes WHERE id=?", [id])
-      const out = await run("DELETE FROM classes WHERE id=?", [id])
+      const { row, out } = await withTransaction(async () => {
+        const row = await get("SELECT name FROM classes WHERE id=? FOR UPDATE", [id])
+        if (row?.name) {
+          const referenced = await get(`SELECT id FROM schedule_assignment_versions v WHERE EXISTS (
+            SELECT 1 FROM jsonb_array_elements(v.assignments || v.previous_assignments) a
+            WHERE a->>'red_class'=? OR a->>'duty_class'=?
+          ) LIMIT 1`, [row.name, row.name])
+          if (referenced) {
+            const error = new Error("Không thể xóa lớp đã có trong lịch sử phân công. Hãy ngừng hoạt động lớp để giữ lịch sử.")
+            error.status = 409
+            throw error
+          }
+        }
+        return { row, out: await run("DELETE FROM classes WHERE id=?", [id]) }
+      })
 
       if (row?.name && out.changes) {
         updateExcel(row.name, { deleted: true })

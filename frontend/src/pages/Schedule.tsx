@@ -15,6 +15,8 @@ type Week = {
   start_date: string
   end_date: string
   assignments: Assignment[]
+  initial_assignments?: Assignment[]
+  assignment_versions?: { effective_date: string; assignments: Assignment[] }[]
 }
 
 function formatDateVN(dateStr: string) {
@@ -198,6 +200,23 @@ export default function Schedule() {
                 <GradeColumn title="Khối 12" items={assignmentsByGrade.g12} accent="bg-amber-50 text-amber-700" />
               </div>
             )}
+            {currentWeek?.assignment_versions?.length ? (
+              <details className="rounded-2xl border border-slate-200 bg-white p-5 text-sm text-slate-700">
+                <summary className="cursor-pointer font-semibold">Các giai đoạn phân công trong tuần</summary>
+                {!currentWeek.assignment_versions.some((version) => version.effective_date === currentWeek.start_date) && (
+                  <div className="mt-4 border-t border-slate-100 pt-3">
+                    <p className="font-semibold">Từ {formatDateVN(currentWeek.start_date)}</p>
+                    <p className="mt-2">{currentWeek.initial_assignments?.map((item) => `${item.red_class} → ${item.duty_class}`).join(", ") || "Không có phân công"}</p>
+                  </div>
+                )}
+                {currentWeek.assignment_versions.filter((version, index, versions) => !versions.slice(index + 1).some((item) => item.effective_date === version.effective_date)).map((version) => (
+                  <div key={version.effective_date} className="mt-4 border-t border-slate-100 pt-3">
+                    <p className="font-semibold">Từ {formatDateVN(version.effective_date)}</p>
+                    <p className="mt-2">{version.assignments.map((item) => `${item.red_class} → ${item.duty_class}`).join(", ") || "Không có phân công"}</p>
+                  </div>
+                ))}
+              </details>
+            ) : null}
           </section>
         </section>
       </main>

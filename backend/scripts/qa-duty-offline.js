@@ -126,7 +126,7 @@ async function main() {
   const clientA = crypto.randomUUID()
   const clientB = crypto.randomUUID()
   clientIds.push(clientA, clientB)
-  const createPayload = { client_id: clientA, date: localDate(), created_at: new Date().toISOString() }
+  const createPayload = { client_id: clientA, date: localDate(), duty_class: dutyClass, created_at: new Date().toISOString() }
   const first = await request("POST", "/api/duty/offline/sessions", createPayload)
   const duplicate = await request("POST", "/api/duty/offline/sessions", createPayload)
   const naturalConflict = await request("POST", "/api/duty/offline/sessions", {

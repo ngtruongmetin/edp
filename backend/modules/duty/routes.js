@@ -352,9 +352,8 @@ function ensureDailySessionsForDate({ weekId, date }, cb) {
             a.duty_class,
             'draft' as status,
             ? as created_at
-          FROM schedule_assignments a
-          WHERE a.week_id=?
-            AND NOT EXISTS (
+          FROM schedule_assignments_for_date(?, ?) a
+          WHERE NOT EXISTS (
               SELECT 1
               FROM duty_sessions s
               WHERE s.week_id=?
@@ -363,7 +362,7 @@ function ensureDailySessionsForDate({ weekId, date }, cb) {
             )
           ON CONFLICT (week_id, date, red_class) DO NOTHING
         `,
-        [weekId, date, now, weekId, weekId, date],
+        [weekId, date, now, weekId, date, weekId, date],
         function (err) {
           if (err) {
             db.run("ROLLBACK", () => cb(err))
@@ -2634,12 +2633,11 @@ router.post(
         db.get(
           `
           SELECT duty_class
-          FROM schedule_assignments
-          WHERE week_id=?
-            AND red_class=?
+          FROM schedule_assignments_for_date(?, ?)
+          WHERE red_class=?
           LIMIT 1
         `,
-          [week.id, redClass],
+          [week.id, today, redClass],
           (err, row) => {
             if (err) return res.status(500).json({ error: err.message })
             const dutyClass = row?.duty_class
@@ -2734,20 +2732,17 @@ router.get(
       db.get(
         `
           SELECT duty_class
-          FROM schedule_assignments
-          WHERE week_id=?
-            AND red_class=?
+          FROM schedule_assignments_for_date(?, ?)
+          WHERE red_class=?
           LIMIT 1
         `,
-        [week.id, redClass],
+        [week.id, today, redClass],
         (err2, row) => {
           if (err2) return res.status(500).json({ error: err2.message })
           const dutyClass = row?.duty_class || null
-          if (!dutyClass) return res.json({ week, duty_class: null, sessions: [] })
-
           aggregateSessions(
-            "WHERE s.week_id=? AND s.duty_class=?",
-            [week.id, dutyClass],
+            "WHERE s.week_id=? AND (s.red_class=? OR s.duty_class=?)",
+            [week.id, redClass, dutyClass],
             (err3, rows) => {
               if (err3) return res.status(500).json({ error: err3.message })
               res.json({ week, duty_class: dutyClass, sessions: rows })
@@ -2816,20 +2811,17 @@ router.get(
           db.get(
             `
               SELECT duty_class
-              FROM schedule_assignments
-              WHERE week_id=?
-                AND red_class=?
+              FROM schedule_assignments_for_date(?, ?)
+              WHERE red_class=?
               LIMIT 1
             `,
-            [week.id, redClass],
+            [week.id, today < week.start_date ? week.start_date : today > week.end_date ? week.end_date : today, redClass],
             (err2, row) => {
               if (err2) return res.status(500).json({ error: err2.message })
               const dutyClass = row?.duty_class || null
-              if (!dutyClass) return res.json({ week, duty_class: null, sessions: [] })
-
               aggregateSessions(
-                "WHERE s.week_id=? AND s.duty_class=?",
-                [week.id, dutyClass],
+                "WHERE s.week_id=? AND (s.red_class=? OR s.duty_class=?)",
+                [week.id, redClass, dutyClass],
                 (err3, rows) => {
                   if (err3) return res.status(500).json({ error: err3.message })
                   res.json({ week, duty_class: dutyClass, sessions: rows || [] })
@@ -2870,19 +2862,19 @@ router.get(
           COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
           ds.signed_at as signature_signed_at
         FROM duty_sessions s
-        JOIN schedule_assignments a
-          ON a.week_id = s.week_id
-         AND a.red_class = ?
-         AND a.duty_class = s.duty_class
         LEFT JOIN daily_bonus b
           ON b.week_id = s.week_id
          AND b.date = s.date
          AND b.class_name = s.duty_class
         ${latestSignatureJoin("ds")}
-        WHERE s.id=?
+        WHERE s.id=? AND (s.red_class=? OR EXISTS (
+          SELECT 1 FROM schedule_weeks sw
+          CROSS JOIN LATERAL schedule_assignments_for_date(sw.id, LEAST(GREATEST(?, sw.start_date), sw.end_date)) a
+          WHERE sw.id=s.week_id AND a.red_class=? AND a.duty_class=s.duty_class
+        ))
         LIMIT 1
       `,
-      [redClass, id],
+      [id, redClass, time.today(), redClass],
       (err, session) => {
 
         if (err) return res.status(500).json({ error: err.message })
@@ -2909,7 +2901,10 @@ router.get(
               [id],
               (err, violations) => {
                 if (err) return res.status(500).json({ error: err.message })
-                res.json({ session, week: week || null, violations })
+                db.all(`SELECT id, action, created_at, actor_id, actor_role, metadata FROM duty_revision_logs WHERE session_id=? ORDER BY id DESC`, [id], (logErr, revisions) => {
+                  if (logErr) return res.status(500).json({ error: logErr.message })
+                  res.json({ session, week: week || null, violations, revisions: revisions || [] })
+                })
               }
             )
           },
@@ -2935,8 +2930,11 @@ router.get(
       const sessionResult = user?.role === "admin"
         ? await pool.query(`SELECT id FROM duty_sessions WHERE id = $1 LIMIT 1`, [sessionId])
         : await pool.query(
-          `SELECT id FROM duty_sessions WHERE id = $1 AND red_class = $2 LIMIT 1`,
-          [sessionId, user?.class_name],
+          `SELECT s.id FROM duty_sessions s JOIN schedule_weeks w ON w.id=s.week_id
+           WHERE s.id=$1 AND (s.red_class=$2 OR EXISTS (
+             SELECT 1 FROM schedule_assignments_for_date(s.week_id, LEAST(GREATEST($3, w.start_date), w.end_date)) a
+             WHERE a.red_class=$2 AND a.duty_class=s.duty_class)) LIMIT 1`,
+          [sessionId, user?.class_name, time.today()],
         )
       if (!sessionResult.rows[0]) throw dutyEvidenceError(404, "Không tìm thấy Phiếu trực.")
 
@@ -2973,6 +2971,8 @@ router.post(
     try {
       const sessionId = Number(req.params.id)
       const redClass = req.session.user?.class_name
+      const owner = await pool.query(`SELECT id FROM duty_sessions WHERE id = $1 AND red_class = $2 LIMIT 1`, [sessionId, redClass])
+      if (!owner.rows[0]) throw dutyEvidenceError(404, "Không tìm thấy Phiếu trực.")
       await ensureSignedSnapshotAsync(sessionId)
       client = await pool.connect()
       await client.query("BEGIN")
@@ -3138,17 +3138,20 @@ router.get("/evidence/:id/file", requireLogin, async (req, res) => {
     const user = req.session.user
     const imageResult = await pool.query(
       `
-        SELECT image.file_path, image.file_name, image.mime_type, session.red_class
+        SELECT image.file_path, image.file_name, image.mime_type, session.red_class,
+          EXISTS (SELECT 1 FROM schedule_weeks w
+            CROSS JOIN LATERAL schedule_assignments_for_date(w.id, LEAST(GREATEST($2, w.start_date), w.end_date)) a
+            WHERE w.id=session.week_id AND a.red_class=$3 AND a.duty_class=session.duty_class) AS assigned
         FROM duty_evidence_images image
         JOIN duty_sessions session ON session.id = image.session_id
         WHERE image.id = $1
         LIMIT 1
       `,
-      [imageId],
+      [imageId, time.today(), user?.class_name || ""],
     )
     const image = imageResult.rows[0]
     if (!image) throw dutyEvidenceError(404, "Không tìm thấy ảnh minh chứng.")
-    if (user?.role !== "admin" && image.red_class !== user?.class_name) {
+    if (user?.role !== "admin" && !(user?.role === "co_do" && (image.red_class === user?.class_name || image.assigned))) {
       throw dutyEvidenceError(403, "Bạn không có quyền xem ảnh minh chứng này.")
     }
 
@@ -5838,12 +5841,26 @@ BAN CAN SU: get duty sessions by red_class
 router.get(
   "/sessions",
   requireLogin,
+  requireRole(["admin", "co_do", "ban_can_su", "gvcn"]),
   (req, res) => {
 
     const redClass = req.query.red_class
 
     let whereSql = "WHERE 1=1"
     let params = []
+
+    const user = req.session.user
+    if (user.role === "co_do") {
+      whereSql += ` AND (s.red_class=? OR EXISTS (
+        SELECT 1 FROM schedule_weeks w
+        CROSS JOIN LATERAL schedule_assignments_for_date(w.id, LEAST(GREATEST(?, w.start_date), w.end_date)) a
+        WHERE w.id=s.week_id AND a.red_class=? AND a.duty_class=s.duty_class
+      ))`
+      params.push(user.class_name, time.today(), user.class_name)
+    } else if (user.role !== "admin") {
+      whereSql += " AND s.duty_class=?"
+      params.push(user.class_name)
+    }
 
     if (redClass) {
       whereSql += " AND s.red_class=?"

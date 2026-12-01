@@ -11,6 +11,7 @@ type DutyOfflineContextValue = {
   readiness: DutyOfflineReadiness
   offlineEnabled: boolean
   syncNow: () => Promise<void>
+  retryFailed: () => Promise<void>
 }
 
 const DutyOfflineContext = createContext<DutyOfflineContextValue | null>(null)
@@ -128,7 +129,7 @@ export function DutyOfflineProvider({ children }: { children: ReactNode }) {
   }, [offlineEnabled, ownerClass, repository])
 
   return (
-    <DutyOfflineContext.Provider value={{ repository, status, readiness: offlineEnabled ? readiness : { ready: false, syncing: false }, offlineEnabled, syncNow: () => offlineEnabled ? engine?.sync() ?? Promise.resolve() : Promise.resolve() }}>
+    <DutyOfflineContext.Provider value={{ repository, status, readiness: offlineEnabled ? readiness : { ready: false, syncing: false }, offlineEnabled, syncNow: () => offlineEnabled ? engine?.sync() ?? Promise.resolve() : Promise.resolve(), retryFailed: () => offlineEnabled ? engine?.retryFailed() ?? Promise.resolve() : Promise.resolve() }}>
       {children}
     </DutyOfflineContext.Provider>
   )

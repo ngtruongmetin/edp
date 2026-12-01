@@ -295,9 +295,10 @@ router.get("/",(req,res)=>{
 
     db.all(`
       SELECT red_class,duty_class
-      FROM schedule_assignments
-      WHERE week_id=?
-    `,[week.id],(err,rows)=>{
+      FROM schedule_assignments_for_date(?, ?)
+    `,[week.id, time.today()],(err,rows)=>{
+
+      if(err) return res.status(500).json({error:err.message})
 
       res.json({
         week,
@@ -316,7 +317,11 @@ PUBLIC: ALL WEEKS WITH ASSIGNMENTS
 router.get("/all", (req, res) => {
   db.all(
     `
-      SELECT *
+      SELECT weeks.*,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('red_class', initial.red_class, 'duty_class', initial.duty_class) ORDER BY initial.red_class)
+          FROM schedule_assignments_for_date(weeks.id, weeks.start_date) initial), '[]'::jsonb) AS initial_assignments,
+        COALESCE((SELECT jsonb_agg(jsonb_build_object('effective_date', v.effective_date, 'assignments', v.assignments) ORDER BY v.effective_date, v.id)
+          FROM schedule_assignment_versions v WHERE v.week_id=weeks.id), '[]'::jsonb) AS assignment_versions
       FROM (${weekSelectSql()}) weeks
       ORDER BY week_number DESC
     `,
@@ -333,11 +338,12 @@ router.get("/all", (req, res) => {
 
       db.all(
         `
-          SELECT week_id, red_class, duty_class
-          FROM schedule_assignments
-          WHERE week_id IN (${placeholders})
+          SELECT w.id AS week_id, a.red_class, a.duty_class
+          FROM schedule_weeks w
+          CROSS JOIN LATERAL schedule_assignments_for_date(w.id, LEAST(GREATEST(?, w.start_date), w.end_date)) a
+          WHERE w.id IN (${placeholders})
         `,
-        ids,
+        [time.today(), ...ids],
         (err2, rows) => {
           if (err2) return res.status(500).json({ error: err2.message })
 
@@ -412,14 +418,13 @@ requireRole(["admin"]),
 
     db.all(`
       SELECT red_class,duty_class
-      FROM schedule_assignments
-      WHERE week_id=?
-    `,[id],(err,rows)=>{
+      FROM schedule_assignments_for_date(?, ?)
+    `,[id, week.end_date],(err,rows)=>{
 
       if(err) return res.status(500).json({error:err.message})
-      res.json({
-        week,
-        assignments:rows
+      db.all(`SELECT effective_date, previous_assignments, assignments, actor, created_at FROM schedule_assignment_versions WHERE week_id=? ORDER BY id DESC`, [id], (historyErr, history) => {
+        if (historyErr) return res.status(500).json({error: historyErr.message})
+        res.json({ week, assignments: rows, history: history || [] })
       })
 
     })
@@ -471,7 +476,7 @@ requireRole(["admin"]),
         // (fresh FK enforcement would otherwise reject old/orphan assignments).
         const lastWeek = await get(
           `
-          SELECT id
+          SELECT id, end_date
           FROM schedule_weeks
           WHERE id < ?
           ORDER BY id DESC
@@ -484,12 +489,11 @@ requireRole(["admin"]),
           const rows = await all(
             `
             SELECT sa.red_class, sa.duty_class
-            FROM schedule_assignments sa
+            FROM schedule_assignments_for_date(?, ?) sa
             JOIN classes cr ON cr.name = sa.red_class
             JOIN classes cd ON cd.name = sa.duty_class
-            WHERE sa.week_id=?
           `,
-            [lastWeek.id],
+            [lastWeek.id, lastWeek.end_date],
           )
 
           for (const r of rows) {
@@ -547,36 +551,51 @@ router.post(
 
     ;(async () => {
       try {
-        await assertWeekUnlocked(week_id)
-        if (monthId) await assertMonthUnlocked(monthId)
-        if (monthId) {
-          await run(
-            `
-              UPDATE schedule_weeks
-              SET month_id=?,
-                  week_number=COALESCE(?, week_number),
-                  start_date=?,
-                  end_date=?,
-                  start_datetime=?,
-                  end_datetime=?
-              WHERE id=?
-            `,
-            [monthId, weekNumber, start, end, times.startDateTime, times.endDateTime, week_id],
-          )
-        } else {
-          await run(
-            `
-              UPDATE schedule_weeks
-              SET week_number=COALESCE(?, week_number),
-                  start_date=?,
-                  end_date=?,
-                  start_datetime=?,
-                  end_datetime=?
-              WHERE id=?
-            `,
-            [weekNumber, start, end, times.startDateTime, times.endDateTime, week_id],
-          )
-        }
+        await withTransaction(async () => {
+          // Use the same row lock as assignment changes. Validation and the
+          // update must see one consistent history, including concurrent saves.
+          const current = await get(`SELECT start_date, end_date, start_datetime, end_datetime FROM schedule_weeks WHERE id=? FOR UPDATE`, [week_id])
+          await assertWeekUnlocked(week_id)
+          if (monthId) await assertMonthUnlocked(monthId)
+          if (current && (current.start_date !== start || current.end_date !== end ||
+            (current.start_datetime || `${current.start_date} 00:00:00`) !== times.startDateTime ||
+            (current.end_datetime || `${current.end_date} 23:59:59`) !== times.endDateTime)) {
+            const history = await get(`SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM duty_sessions WHERE week_id=?) OR EXISTS (SELECT 1 FROM schedule_assignment_versions WHERE week_id=?)`, [week_id, week_id])
+            if (history) {
+              const error = new Error("Không thể đổi ngày của tuần đã có phiếu hoặc lịch sử phân công.")
+              error.status = 409
+              throw error
+            }
+          }
+          if (monthId) {
+            await run(
+              `
+                UPDATE schedule_weeks
+                SET month_id=?,
+                    week_number=COALESCE(?, week_number),
+                    start_date=?,
+                    end_date=?,
+                    start_datetime=?,
+                    end_datetime=?
+                WHERE id=?
+              `,
+              [monthId, weekNumber, start, end, times.startDateTime, times.endDateTime, week_id],
+            )
+          } else {
+            await run(
+              `
+                UPDATE schedule_weeks
+                SET week_number=COALESCE(?, week_number),
+                    start_date=?,
+                    end_date=?,
+                    start_datetime=?,
+                    end_datetime=?
+                WHERE id=?
+              `,
+              [weekNumber, start, end, times.startDateTime, times.endDateTime, week_id],
+            )
+          }
+        })
 
         const syncedWeek = await new Promise((resolve, reject) => {
           syncWeekStatus(week_id, (syncError, week) => {
@@ -609,8 +628,17 @@ requireRole(["admin"]),
 
   ;(async () => {
     try {
-      await assertWeekUnlocked(id)
-      const out = await run("DELETE FROM schedule_weeks WHERE id=?", [id])
+      const out = await withTransaction(async () => {
+        await get(`SELECT id FROM schedule_weeks WHERE id=? FOR UPDATE`, [id])
+        await assertWeekUnlocked(id)
+        const history = await get(`SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM duty_sessions WHERE week_id=?) OR EXISTS (SELECT 1 FROM schedule_assignment_versions WHERE week_id=?)`, [id, id])
+        if (history) {
+          const error = new Error("Không thể xóa tuần đã có phiếu hoặc lịch sử phân công.")
+          error.status = 409
+          throw error
+        }
+        return run("DELETE FROM schedule_weeks WHERE id=?", [id])
+      })
       res.json({ success: true, deleted: out.changes })
     } catch (err) {
       const out = mapDatabaseError(err, err.message)
@@ -630,7 +658,7 @@ requireLogin,
 requireRole(["admin"]),
 (req,res)=>{
 
-  const {week_id,assignments} = req.body
+  const {week_id,assignments,expected_assignments} = req.body
 
   if(!week_id || !Array.isArray(assignments)){
     return res.status(400).json({error:"Invalid request"})
@@ -639,28 +667,42 @@ requireRole(["admin"]),
   ;(async () => {
     try {
       await assertWeekUnlocked(week_id)
-      await withTransaction(async () => {
-        await run(
-          `
-          DELETE FROM schedule_assignments
-          WHERE week_id=?
-        `,
-          [week_id],
-        )
-
-        for (const a of assignments) {
-          await run(
-            `
-            INSERT INTO schedule_assignments
-            (week_id,red_class,duty_class)
-            VALUES(?,?,?)
-          `,
-            [week_id, a.red_class, a.duty_class],
-          )
+      const effectiveDate = await withTransaction(async () => {
+        const fail = (message, status = 400) => { const error = new Error(message); error.status = status; throw error }
+        const week = await get(`SELECT id, start_date, end_date, status FROM schedule_weeks WHERE id=? FOR UPDATE`, [week_id])
+        if (!week) fail("Không tìm thấy tuần trực.", 404)
+        if (week.status === WEEK_STATUSES.SUMMARIZED) fail("Tuần đã khóa.", 403)
+        await assertWeekUnlocked(week_id)
+        const today = time.today()
+        const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
+        const effectiveDate = today < week.start_date ? week.start_date : tomorrow
+        if (effectiveDate > week.end_date) fail("Không còn ngày trong tuần để áp dụng phân công mới.", 409)
+        if (assignments.some((a) => !a || typeof a.red_class !== "string" || !a.red_class.trim() || typeof a.duty_class !== "string")) fail("Dữ liệu phân công không hợp lệ.")
+        const normalized = assignments.map((a) => ({ red_class: a.red_class.trim(), duty_class: a.duty_class.trim() })).filter((a) => a.duty_class)
+        const reds = new Set(), duties = new Set()
+        for (const a of normalized) {
+          if (!a.red_class || !a.duty_class || a.red_class === a.duty_class || reds.has(a.red_class) || duties.has(a.duty_class)) fail("Phân công không hợp lệ: mỗi lớp chỉ được phân công một lần và không tự trực lớp mình.")
+          reds.add(a.red_class); duties.add(a.duty_class)
         }
+        const classes = await all(`SELECT name, is_active FROM classes ORDER BY id FOR SHARE`)
+        const activeNames = new Set(classes.filter((c) => Number(c.is_active) === 1).map((c) => c.name))
+        const existing = await all(`SELECT red_class, duty_class FROM schedule_assignments_for_date(?, ?)`, [week_id, effectiveDate])
+        const keys = (items) => items.map((a) => JSON.stringify([a.red_class, a.duty_class])).sort()
+        const existingKeys = new Set(keys(existing))
+        if (normalized.some((a) => (!activeNames.has(a.red_class) || !activeNames.has(a.duty_class)) && !existingKeys.has(JSON.stringify([a.red_class, a.duty_class])))) fail("Phân công mới chứa lớp không tồn tại hoặc đã ngừng hoạt động.")
+        if (expected_assignments !== undefined) {
+          if (!Array.isArray(expected_assignments) || expected_assignments.some((item) => !item || typeof item.red_class !== "string" || typeof item.duty_class !== "string")) fail("Dữ liệu phân công ban đầu không hợp lệ.")
+          if (JSON.stringify(keys(existing)) !== JSON.stringify(keys(expected_assignments))) fail("Lịch đã được thay đổi bởi người khác. Hãy tải lại tuần trước khi lưu.", 409)
+        }
+        if (JSON.stringify(keys(existing)) === JSON.stringify(keys(normalized))) return null
+        const futureSession = await get(`SELECT id FROM duty_sessions WHERE week_id=? AND date>=? LIMIT 1`, [week_id, effectiveDate])
+        if (futureSession) fail("Đã có phiếu từ ngày áp dụng; không thể đổi lịch tự động. Hãy liên hệ quản trị viên.", 409)
+        await run(`INSERT INTO schedule_assignment_versions (week_id, effective_date, assignments, previous_assignments, actor, created_at) VALUES (?, ?, ?::jsonb, ?::jsonb, ?, ?)`,
+          [week_id, effectiveDate, JSON.stringify(normalized), JSON.stringify(existing), req.session.user?.username || "admin", time.now()])
+        return effectiveDate
       })
 
-      res.json({ success: true })
+      res.json({ success: true, effective_date: effectiveDate })
     } catch (err) {
       const out = mapDatabaseError(err, err.message)
       res.status(out.status).json({ error: out.error })

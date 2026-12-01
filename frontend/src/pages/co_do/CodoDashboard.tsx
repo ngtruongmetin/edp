@@ -5,9 +5,10 @@ import { useAuth } from "../../auth/AuthContext"
 
 import Navbar from "../../components/Navbar"
 import SignatureDisplay from "../../components/SignatureDisplay"
+import DutyEvidencePanel from "../../components/DutyEvidencePanel"
 import Footer from "../../components/Footer"
 import toast from "react-hot-toast"
-import { formatDutyStatus } from "../../utils/dutyFormat"
+import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from "../../utils/dutyFormat"
 import { usePageTitle } from "../../utils/usePageTitle"
 import { useDutyOffline } from "../../offline/duty/DutyOfflineContext"
 import type { OfflineDutySession } from "../../offline/duty/types"
@@ -45,7 +46,7 @@ type DutySessionListItem = {
 export default function CoDoDashboard() {
   usePageTitle("EDP | Cờ đỏ")
   const { user: authUser, isOffline } = useAuth()
-  const { repository, syncNow, offlineEnabled } = useDutyOffline()
+  const { repository, syncNow, offlineEnabled, status, retryFailed } = useDutyOffline()
 
   const [time, setTime] = useState("")
   const [date, setDate] = useState("")
@@ -173,9 +174,9 @@ export default function CoDoDashboard() {
       setWeek(res.data.week || null)
       const sessions: DutySessionListItem[] = res.data.sessions || []
       setMyWeekSessions(sessions)
-      await Promise.all(sessions.map((item) => repository.cacheServerSession(item, [], res.data.week)))
-
       setDutyClassView(res.data.duty_class || null)
+      const cached = await Promise.allSettled(sessions.filter((item) => item.red_class === className).map((item) => repository.cacheServerSession(item, undefined, res.data.week)))
+      if (cached.some((result) => result.status === "rejected")) console.warn("Không thể lưu một số phiếu trên thiết bị.")
     } catch (err) {
       console.error(err)
       await loadCachedWeek(id)
@@ -233,10 +234,9 @@ export default function CoDoDashboard() {
   const latestWeek = weeks[0] || null
 
   async function openDetail(id: number) {
-    navigate(`/co_do/duty/${id}`)
-    return
-
     if (isOffline) {
+      const session = myWeekSessions.find((item) => item.id === id)
+      if (session?.red_class === className) { navigate(`/co_do/duty/${id}`); return }
       toast("Chi tiết phiếu cần kết nối mạng")
       return
     }
@@ -249,6 +249,7 @@ export default function CoDoDashboard() {
     } catch (err) {
       console.error(err)
       toast.error("Không tải được phiếu")
+      setDetailId(null)
     }
   }
 
@@ -274,6 +275,14 @@ export default function CoDoDashboard() {
       <Navbar />
 
       <div className="flex-1 max-w-md mx-auto w-full px-4 pt-4 pb-28 space-y-4">
+        {status.phase === "error" && status.lastError && (
+          <div role="alert" className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+            <p className="font-semibold">Phiếu chưa đồng bộ</p>
+            <p className="mt-1">{status.lastError}</p>
+            <p className="mt-1">Dữ liệu vẫn được giữ trên thiết bị. Hãy liên hệ quản trị viên để được hỗ trợ.</p>
+            <button type="button" onClick={() => void retryFailed()} className="mt-2 font-semibold underline">Thử đồng bộ lại</button>
+          </div>
+        )}
         <div className="overflow-hidden rounded-[28px] bg-gradient-to-br from-[#2e77df] via-[#2b6fd0] to-[#1f5fc0] text-white shadow-[0_18px_42px_rgba(30,64,175,0.28)]">
           <div className="p-5">
             <div className="flex items-start gap-3">
@@ -411,7 +420,7 @@ export default function CoDoDashboard() {
                   <div className="flex items-start gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="text-[15px] font-semibold text-gray-900">
-                        {weekday(s.date)} {formatDate(s.date)}: trực {s.duty_class}
+                        {weekday(s.date)} {formatDate(s.date)}: Cờ đỏ {s.red_class} trực {s.duty_class}
                       </div>
                       <div className="mt-0.5 text-xs text-gray-500">
                         Tổng điểm:{" "}
@@ -525,14 +534,15 @@ export default function CoDoDashboard() {
                     <div className="mt-1 text-xs text-gray-600">
                       Trạng thái: {formatDutyStatus(detail.session.status)}
                     </div>
-                    <div className="mt-3 flex gap-2">
+                    {detail.session.red_class !== className && <p className="mt-2 text-xs text-gray-600">Phiếu do lớp cờ đỏ khác ghi nhận; bạn chỉ có quyền xem.</p>}
+                    {detail.session.red_class === className && <div className="mt-3 flex gap-2">
                       <button
                         onClick={() => editSession(detail.session.id)}
                         className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white shadow-sm"
                       >
                         Chỉnh sửa / Ký lại
                       </button>
-                    </div>
+                    </div>}
                   </div>
 
                   <div className="overflow-hidden rounded-2xl ring-1 ring-blue-100 bg-slate-50">
@@ -543,6 +553,18 @@ export default function CoDoDashboard() {
                         {detail.session.confirmation_method === "legacy_photo" ? "Đã xác nhận bằng ảnh chụp khuôn mặt" : detail.session.confirmation_method === "admin_override" ? "Admin override" : "Chưa có chữ ký"}
                       </div>
                     )}
+                  </div>
+
+                  <DutyEvidencePanel sessionId={Number(detail.session.id)} readOnly />
+                  <div className="space-y-2">
+                    <div className="text-sm font-semibold text-gray-900">Lịch sử chỉnh sửa</div>
+                    {detail.revisions?.length ? detail.revisions.map((revision: any) => (
+                      <div key={revision.id} className="rounded-xl border border-blue-100 p-3 text-xs">
+                        <div className="text-gray-500">{revision.created_at} · {revision.actor_role || "Hệ thống"}</div>
+                        <div className="font-semibold">{formatRevisionAction(revision.action)}</div>
+                        {formatRevisionDetails(revision) && <div className="mt-1 text-gray-600">{formatRevisionDetails(revision)}</div>}
+                      </div>
+                    )) : <div className="text-sm text-gray-600">Chưa có.</div>}
                   </div>
 
                   <div className="space-y-2">

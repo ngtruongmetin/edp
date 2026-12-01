@@ -52,13 +52,9 @@ async function loadCodoDutyContext({ dutyId, redClass }) {
         c.id as target_class_id,
         c.name as target_class_name
       FROM duty_sessions s
-      JOIN schedule_assignments a
-        ON a.week_id = s.week_id
-       AND a.red_class = ?
-       AND a.duty_class = s.duty_class
       LEFT JOIN classes c
         ON c.name = s.duty_class
-      WHERE s.id = ?
+      WHERE s.red_class = ? AND s.id = ?
       LIMIT 1
     `,
     [redClass, normalizedDutyId],

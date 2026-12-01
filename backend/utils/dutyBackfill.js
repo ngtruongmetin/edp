@@ -38,9 +38,8 @@ function ensureDailySessionsForDate({ weekId, date }, cb) {
             a.duty_class,
             'draft' as status,
             ? as created_at
-          FROM schedule_assignments a
-          WHERE a.week_id=?
-            AND NOT EXISTS (
+          FROM schedule_assignments_for_date(?, ?) a
+          WHERE NOT EXISTS (
               SELECT 1
               FROM duty_sessions s
               WHERE s.week_id=?
@@ -49,7 +48,7 @@ function ensureDailySessionsForDate({ weekId, date }, cb) {
             )
           ON CONFLICT (week_id, date, red_class) DO NOTHING
         `,
-        [weekId, date, now, weekId, weekId, date],
+        [weekId, date, now, weekId, date, weekId, date],
         function (err2) {
           if (err2) {
             db.run("ROLLBACK", () => cb(err2))
@@ -74,6 +73,11 @@ function backfillDates(dates) {
       console.log("[dutyBackfill] done")
       db.close()
       return
+    }
+
+    if (date > time.today()) {
+      console.log(`[dutyBackfill] skip future date ${date}`)
+      return next()
     }
 
     if (isSunday(date)) {

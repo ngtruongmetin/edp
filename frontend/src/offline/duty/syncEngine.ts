@@ -100,7 +100,12 @@ export class DutySyncEngine {
 
       while (!this.stopped && navigator.onLine) {
         operations = await dutyStorage.listOperations(this.ownerClass)
-        const syncable = operations.filter((item) => item.status === "pending" || item.status === "syncing")
+        const seenSessions = new Set<string>()
+        const syncable = operations.filter((item) => {
+          if (seenSessions.has(item.clientId)) return false
+          seenSessions.add(item.clientId)
+          return item.status === "pending" || item.status === "syncing"
+        })
         const next = syncable.find((item) => item.nextAttemptAt <= Date.now())
         if (!next) {
           if (syncable.length) {
@@ -121,7 +126,8 @@ export class DutySyncEngine {
         } catch (error) {
           const retryCount = next.retryCount + 1
           const delay = Math.min(MAX_RETRY_MS, BASE_RETRY_MS * 2 ** Math.min(retryCount - 1, 8))
-          const message = error instanceof Error ? error.message : "Không thể đồng bộ."
+          const serverMessage = axios.isAxiosError(error) && typeof error.response?.data?.error === "string" ? error.response.data.error : null
+          const message = serverMessage || (error instanceof Error ? error.message : "Không thể đồng bộ.")
           const responseStatus = axios.isAxiosError(error) ? error.response?.status : undefined
           const permanent = responseStatus != null && responseStatus >= 400 && responseStatus < 500 && responseStatus !== 408 && responseStatus !== 429
           await dutyStorage.putOperation({
@@ -132,7 +138,8 @@ export class DutySyncEngine {
             lastError: message,
           })
           this.setStatus({ isOnline: navigator.onLine, phase: "error", lastError: message })
-          if (!permanent) this.scheduleRetry(delay)
+          if (permanent) continue
+          this.scheduleRetry(delay)
           break
         }
       }
@@ -140,6 +147,14 @@ export class DutySyncEngine {
       this.running = false
       await this.refreshStatus()
     }
+  }
+
+  async retryFailed() {
+    const operations = await dutyStorage.listOperations(this.ownerClass)
+    for (const item of operations.filter((operation) => operation.status === "failed")) {
+      await dutyStorage.putOperation({ ...item, status: "pending", nextAttemptAt: 0, lastError: undefined })
+    }
+    await this.sync()
   }
 
   private async execute(operation: DutyOfflineOperation) {
@@ -212,11 +227,12 @@ export class DutySyncEngine {
   }
 
   private async createSession(session: OfflineDutySession, operation: DutyOfflineOperation) {
-    const response = await api.post("/duty/offline/sessions", operation.payload)
+    const response = await api.post("/duty/offline/sessions", { ...operation.payload, duty_class: session.dutyClass })
+    const current = await dutyStorage.getSession(session.clientId)
+    if (!current) return
     await dutyStorage.putSession({
-      ...session,
+      ...current,
       serverId: Number(response.data.session_id),
-      status: response.data.session?.status || session.status,
       updatedAt: new Date().toISOString(),
     })
   }

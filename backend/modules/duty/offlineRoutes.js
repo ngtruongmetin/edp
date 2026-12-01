@@ -153,7 +153,11 @@ async function ensureAttendanceCategory(client, weekId, ruleId, previousRuleId =
   }
 }
 
-async function findCompletedOperation(client, operationId, clientId, operationType) {
+async function findCompletedOperation(client, operationId, clientId, operationType, redClass) {
+  const owner = await client.query(`SELECT s.id FROM duty_session_client_ids identity
+    JOIN duty_sessions s ON s.id=identity.session_id
+    WHERE identity.client_id=$1 AND identity.red_class=$2 AND s.red_class=$2 LIMIT 1`, [clientId, redClass])
+  if (!owner.rows[0]) throw httpError(404, "Kh?ng t?m th?y Phi?u tr?c.")
   const result = await client.query(
     `
       SELECT response_json
@@ -279,8 +283,8 @@ async function buildOfflineSnapshot(ownerClass) {
   const week = rawWeek ? { ...rawWeek, status: statusForWeek(rawWeek) } : null
   const assignmentsResult = week
     ? await pool.query(
-      `SELECT red_class, duty_class FROM schedule_assignments WHERE week_id = $1 AND red_class = $2 LIMIT 1`,
-      [week.id, ownerClass],
+      `SELECT red_class, duty_class FROM schedule_assignments_for_date($1, $2) WHERE red_class = $3 LIMIT 1`,
+      [week.id, time.today(), ownerClass],
     )
     : { rows: [] }
 
@@ -318,7 +322,7 @@ async function buildOfflineSnapshot(ownerClass) {
     ...versionedData,
     data_version: offlineDataVersion(versionedData),
     generated_at: time.now(),
-    valid_until: snapshotValidUntil(week),
+    valid_until: week ? [snapshotValidUntil(week), `${time.today()}T23:59:59+07:00`].filter(Boolean).sort()[0] : null,
   }
 }
 
@@ -395,6 +399,9 @@ router.post("/sessions", handleRoute(async (req, res) => {
   const redClass = req.session.user.class_name
   const date = String(req.body.date || "").trim()
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw httpError(400, "Ngày trực không hợp lệ.")
+  if (date > time.today()) throw httpError(400, "Không thể tạo phiếu cho ngày trong tương lai.")
+  const claimedDutyClass = String(req.body.duty_class || "").trim()
+  if (!claimedDutyClass) throw httpError(409, "Thiếu lớp được trực trong phiếu ngoại tuyến. Hãy cập nhật ứng dụng và thử đồng bộ lại.")
 
   const result = await transaction(async (client) => {
     const aliasResult = await client.query(
@@ -407,7 +414,10 @@ router.post("/sessions", handleRoute(async (req, res) => {
       `,
       [clientId, redClass],
     )
-    if (aliasResult.rows[0]) return { ...aliasResult.rows[0], existing: true }
+    if (aliasResult.rows[0]) {
+      if (aliasResult.rows[0].date !== date || aliasResult.rows[0].duty_class !== claimedDutyClass) throw httpError(409, "Phiếu ngoại tuyến không khớp với phiếu đã lưu. Liên hệ quản trị viên.")
+      return { ...aliasResult.rows[0], existing: true }
+    }
 
     const weekResult = await client.query(
       `
@@ -423,11 +433,12 @@ router.post("/sessions", handleRoute(async (req, res) => {
     await ensureWeekOpen(client, week.id)
 
     const assignmentResult = await client.query(
-      `SELECT duty_class FROM schedule_assignments WHERE week_id = $1 AND red_class = $2 LIMIT 1`,
-      [week.id, redClass],
+      `SELECT duty_class FROM schedule_assignments_for_date($1, $2) WHERE red_class = $3 LIMIT 1`,
+      [week.id, date, redClass],
     )
     const dutyClass = assignmentResult.rows[0]?.duty_class
     if (!dutyClass) throw httpError(400, "Không có phân công trực.")
+    if (dutyClass !== claimedDutyClass) throw httpError(409, "Lịch trực đã thay đổi; phiếu ngoại tuyến không khớp lớp được phân công. Liên hệ quản trị viên.")
 
     let sessionResult = await client.query(
       `
@@ -447,6 +458,7 @@ router.post("/sessions", handleRoute(async (req, res) => {
         [week.id, date, redClass],
       )
       session = sessionResult.rows[0]
+      if (!session || session.duty_class !== claimedDutyClass) throw httpError(409, "Phiếu đã lưu có lớp được trực khác. Liên hệ quản trị viên.")
       await client.query(`UPDATE duty_sessions SET client_id = COALESCE(client_id, $1) WHERE id = $2`, [clientId, session.id])
     }
 
@@ -501,7 +513,7 @@ router.post("/sessions/:clientId/violations", handleRoute(async (req, res) => {
   if (!ruleId || !Number.isFinite(quantity) || quantity < 1 || !note) throw httpError(400, "Dữ liệu vi phạm không hợp lệ.")
 
   const response = await transaction(async (client) => {
-    const completed = await findCompletedOperation(client, operationId, clientId, "add_violation")
+    const completed = await findCompletedOperation(client, operationId, clientId, "add_violation", req.session.user.class_name)
     if (completed) return completed
     const session = await getOwnedSession(client, clientId, req.session.user.class_name)
     await ensureWeekOpen(client, session.week_id)
@@ -535,7 +547,7 @@ router.post("/sessions/:clientId/violations/delete", handleRoute(async (req, res
   if (!violationId && !violationClientId) throw httpError(400, "Vi phạm không hợp lệ.")
 
   const response = await transaction(async (client) => {
-    const completed = await findCompletedOperation(client, operationId, clientId, "delete_violation")
+    const completed = await findCompletedOperation(client, operationId, clientId, "delete_violation", req.session.user.class_name)
     if (completed) return completed
     const session = await getOwnedSession(client, clientId, req.session.user.class_name)
     await ensureWeekOpen(client, session.week_id)
@@ -578,7 +590,7 @@ router.post("/sessions/:clientId/violations/update", handleRoute(async (req, res
   }
 
   const response = await transaction(async (client) => {
-    const completed = await findCompletedOperation(client, operationId, clientId, "update_violation")
+    const completed = await findCompletedOperation(client, operationId, clientId, "update_violation", req.session.user.class_name)
     if (completed) return completed
     const session = await getOwnedSession(client, clientId, req.session.user.class_name)
     await ensureWeekOpen(client, session.week_id)
@@ -617,17 +629,14 @@ router.post(
     const operationId = assertUuid(req.body.operation_id, "operation_id")
     if (!req.file) throw httpError(400, "Thiếu ảnh minh chứng.")
 
-    const existing = await pool.query(
-      `SELECT response_json FROM duty_offline_operations WHERE operation_id = $1 AND session_client_id = $2 AND operation_type = 'upload_evidence' LIMIT 1`,
-      [operationId, clientId],
-    )
-    if (existing.rows[0]) return res.json(existing.rows[0].response_json)
+    const existing = await findCompletedOperation(pool, operationId, clientId, "upload_evidence", req.session.user.class_name)
+    if (existing) return res.json(existing)
 
     let written
     try {
       written = await writeDutyImage(DUTY_EVIDENCE_DIRECTORY, "duty", req.file)
       const response = await transaction(async (client) => {
-        const completed = await findCompletedOperation(client, operationId, clientId, "upload_evidence")
+        const completed = await findCompletedOperation(client, operationId, clientId, "upload_evidence", req.session.user.class_name)
         if (completed) return completed
         const session = await getOwnedSession(client, clientId, req.session.user.class_name)
         await ensureWeekOpen(client, session.week_id)
@@ -663,7 +672,7 @@ router.post("/sessions/:clientId/evidences/delete", handleRoute(async (req, res)
   let filePath = null
 
   const response = await transaction(async (client) => {
-    const completed = await findCompletedOperation(client, operationId, clientId, "delete_evidence")
+    const completed = await findCompletedOperation(client, operationId, clientId, "delete_evidence", req.session.user.class_name)
     if (completed) return completed
     const session = await getOwnedSession(client, clientId, req.session.user.class_name)
     await ensureWeekOpen(client, session.week_id)
@@ -687,18 +696,15 @@ router.post(
     const operationId = assertUuid(req.body.operation_id, "operation_id")
     const redClass = req.session.user.class_name
 
-    const existing = await pool.query(
-      `SELECT response_json FROM duty_offline_operations WHERE operation_id = $1 AND session_client_id = $2 AND operation_type = 'sign' LIMIT 1`,
-      [operationId, clientId],
-    )
-    if (existing.rows[0]) return res.json(existing.rows[0].response_json)
+    const existing = await findCompletedOperation(pool, operationId, clientId, "sign", req.session.user.class_name)
+    if (existing) return res.json(existing)
 
     let written = null
     try {
       const signature = parseSignatureInput(req)
       if (req.file) written = await writeDutyImage(DUTY_SIGNATURE_DIRECTORY, "duty", req.file)
       const response = await transaction(async (client) => {
-        const completed = await findCompletedOperation(client, operationId, clientId, "sign")
+        const completed = await findCompletedOperation(client, operationId, clientId, "sign", req.session.user.class_name)
         if (completed) return completed
         const session = await getOwnedSession(client, clientId, redClass)
         await ensureWeekOpen(client, session.week_id)

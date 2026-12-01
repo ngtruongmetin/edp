@@ -106,6 +106,7 @@ export interface OfflineDutySession {
 
 export interface DutyOfflineOperation {
   id: string
+  sequence?: number
   clientId: string
   ownerClass: string
   kind: DutyOperationKind

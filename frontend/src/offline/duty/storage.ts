@@ -81,6 +81,14 @@ function notifyChanged() {
   window.dispatchEvent(new CustomEvent(DUTY_STORAGE_CHANGED_EVENT))
 }
 
+async function orderedOperation(store: IDBObjectStore, operation: DutyOfflineOperation) {
+  const existing = await requestResult(store.get(operation.id)) as DutyOfflineOperation | undefined
+  if (existing) return { ...operation, sequence: existing.sequence }
+  const queued = await requestResult(store.getAll()) as DutyOfflineOperation[]
+  const sequence = queued.reduce((latest, item) => Math.max(latest, item.sequence || 0), 0) + 1
+  return { ...operation, sequence }
+}
+
 export class OfflineStorage {
   async getSession(clientId: string) {
     return accessStore(SESSION_STORE, "readonly", async (store) =>
@@ -125,13 +133,18 @@ export class OfflineStorage {
       const all = (await requestResult(store.getAll())) as DutyOfflineOperation[]
       return all
         .filter((item) => item.ownerClass === ownerClass && (includeCompleted || !["completed", "cancelled"].includes(item.status)))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+        .sort((a, b) => {
+          if (a.sequence != null && b.sequence != null) return a.sequence - b.sequence
+          if (a.sequence != null) return 1
+          if (b.sequence != null) return -1
+          return a.createdAt.localeCompare(b.createdAt) || Number(b.kind === "create_session") - Number(a.kind === "create_session")
+        })
     })
   }
 
   async putOperation(operation: DutyOfflineOperation) {
     await accessStore(OPERATION_STORE, "readwrite", async (store) => {
-      await requestResult(store.put(operation))
+      await requestResult(store.put(await orderedOperation(store, operation)))
     })
     notifyChanged()
   }
@@ -142,7 +155,8 @@ export class OfflineStorage {
     const done = transactionDone(tx)
     try {
       await requestResult(tx.objectStore(SESSION_STORE).put(session))
-      await requestResult(tx.objectStore(OPERATION_STORE).put(operation))
+      const operations = tx.objectStore(OPERATION_STORE)
+      await requestResult(operations.put(await orderedOperation(operations, operation)))
       await done
     } finally {
       db.close()

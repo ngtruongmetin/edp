@@ -41,6 +41,14 @@ type Assignment = {
   duty_class: string
 }
 
+type AssignmentHistory = {
+  effective_date: string
+  created_at: string
+  actor: string
+  assignments: Assignment[]
+  previous_assignments: Assignment[]
+}
+
 type GradeKey = "10" | "11" | "12"
 
 type WeekForm = {
@@ -114,9 +122,12 @@ export default function AdminSchedule() {
   const [classes, setClasses] = useState<string[]>([])
   const [assignments, setAssignments] = useState<Record<string, string>>({})
   const [prevAssignments, setPrevAssignments] = useState<Record<string, string>>({})
+  const [assignmentHistory, setAssignmentHistory] = useState<AssignmentHistory[]>([])
+  const [loadedAssignments, setLoadedAssignments] = useState<Assignment[]>([])
   const [loading, setLoading] = useState(true)
   const [savingWeek, setSavingWeek] = useState(false)
   const [savingAssignments, setSavingAssignments] = useState(false)
+  const [assignmentConflict, setAssignmentConflict] = useState(false)
   const [showCreateModal, setShowCreateModal] = useState(false)
   const [weekForm, setWeekForm] = useState<WeekForm>(emptyWeekForm())
 
@@ -242,6 +253,9 @@ export default function AdminSchedule() {
         })
 
       setAssignments(nextAssignments)
+      setLoadedAssignments(res.data.assignments || [])
+      setAssignmentConflict(false)
+      setAssignmentHistory(res.data.history || [])
       setWeekId(id)
       setWeekForm({
         week_number: String(res.data.week?.week_number || ""),
@@ -435,14 +449,17 @@ export default function AdminSchedule() {
         duty_class: assignments[redClass],
       }))
 
-      await api.post("/schedule/save", {
+      const response = await api.post("/schedule/save", {
         week_id: weekId,
         assignments: data,
+        expected_assignments: loadedAssignments,
       })
 
-      toast.success("Đã lưu phân công lịch trực")
+      toast.success(response.data.effective_date ? `Đã lưu phân công có hiệu lực từ ${formatDate(response.data.effective_date)}` : "Phân công không thay đổi")
+      await loadWeek(weekId)
     } catch (err: any) {
       console.error(err)
+      if (err?.response?.status === 409) setAssignmentConflict(true)
       toast.error(err?.response?.data?.error || "Không lưu được phân công")
     } finally {
       setSavingAssignments(false)
@@ -720,6 +737,27 @@ export default function AdminSchedule() {
                 </div>
 
                 {renderWeekForm(weekForm, setWeekForm)}
+
+                <p className="text-sm text-slate-600">Lịch của tuần đang diễn ra sẽ được áp dụng từ ngày mai. Các phiếu đã lập giữ nguyên lớp cờ đỏ ghi nhận.</p>
+                {assignmentConflict && <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
+                  <p>Không thể lưu phân công. Kiểm tra thông báo lỗi; nếu lịch đã được người khác thay đổi, hãy tải lại trước khi chỉnh sửa tiếp.</p>
+                  <button type="button" onClick={() => void loadWeek(selectedWeek.id)} className="mt-2 font-semibold underline">Tải lại lịch đã lưu</button>
+                  <p className="mt-1 text-xs">Tải lại sẽ bỏ các thay đổi chưa lưu trên màn hình.</p>
+                </div>}
+                {assignmentHistory.length > 0 && (
+                  <details className="rounded-2xl border border-slate-200 bg-white p-4 text-sm text-slate-700">
+                    <summary className="cursor-pointer font-semibold">Lịch sử thay đổi phân công</summary>
+                    <div className="mt-3 space-y-4">
+                      {assignmentHistory.map((entry, index) => (
+                        <div key={`${entry.created_at}-${index}`} className="border-t border-slate-100 pt-3">
+                          <p className="font-semibold">Hiệu lực {formatDate(entry.effective_date)} · {entry.actor} · {formatDateTime(entry.created_at)}</p>
+                          <p className="mt-1">Trước: {entry.previous_assignments.map((item) => `${item.red_class} → ${item.duty_class}`).join(", ") || "Không có"}</p>
+                          <p className="mt-1">Sau: {entry.assignments.map((item) => `${item.red_class} → ${item.duty_class}`).join(", ") || "Không có"}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </details>
+                )}
 
                 <div className="flex flex-col gap-3 sm:flex-row sm:justify-end">
                   <button

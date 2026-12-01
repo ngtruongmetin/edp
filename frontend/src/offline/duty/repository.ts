@@ -1,5 +1,4 @@
 import { api } from "../../api/api"
-import { localISODate } from "../../utils/dateLocal"
 import { dutyStorage } from "./storage"
 import type {
   DutyOfflineAttachment,
@@ -44,6 +43,10 @@ const OFFLINE_ENABLED_KEY = "offline-duty-enabled"
 
 function nowIso() {
   return new Date().toISOString()
+}
+
+function schoolDate() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Ho_Chi_Minh", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date())
 }
 
 function localNumericId() {
@@ -103,6 +106,8 @@ export class OfflineDutyRepository {
 
   private isValidOfflineData(value: DutyOfflineDataSnapshot | null): value is DutyOfflineDataSnapshot {
     if (!value || value.version !== 1 || value.owner_class !== this.ownerClass || !value.week?.id) return false
+    const generatedDay = String(value.generated_at || "").slice(0, 10)
+    if (generatedDay !== schoolDate()) return false
     const validUntil = value.valid_until || `${value.week.end_date}T23:59:59+07:00`
     const validUntilMs = Date.parse(validUntil)
     if (!Number.isFinite(validUntilMs) || Date.now() > validUntilMs) return false
@@ -201,11 +206,7 @@ export class OfflineDutyRepository {
       return session
     }
     if (navigator.onLine) {
-      try {
-        await this.syncOfflineData()
-      } catch (error) {
-        console.warn("Khong the lam moi du lieu ngoai tuyen truoc khi tao phien truc.", error)
-      }
+      await this.syncOfflineData()
     }
     const snapshot = await this.getOfflineData()
     if (!this.isValidOfflineData(snapshot)) throw new Error("OFFLINE_DATA_NOT_READY")
@@ -218,7 +219,7 @@ export class OfflineDutyRepository {
       clientId,
       ownerClass: this.ownerClass,
       localId: localNumericId(),
-      date: localISODate(new Date()),
+      date: schoolDate(),
       redClass: this.ownerClass,
       dutyClass: bootstrap.dutyClass,
       week: bootstrap.week,
@@ -240,7 +241,7 @@ export class OfflineDutyRepository {
   }
 
   async findCurrentLocalSession() {
-    const today = localISODate(new Date())
+    const today = schoolDate()
     const sessions = await dutyStorage.listSessions(this.ownerClass)
     return sessions.find((item) => item.date === today) ?? null
   }
@@ -290,9 +291,11 @@ export class OfflineDutyRepository {
     return dutyStorage.listSessions(this.ownerClass)
   }
 
-  async cacheServerSession(raw: ServerSession, rawViolations: Array<Record<string, unknown>>, rawWeek?: DutyWeekSnapshot) {
+  async cacheServerSession(raw: ServerSession, rawViolations?: Array<Record<string, unknown>>, rawWeek?: DutyWeekSnapshot) {
+    if (raw.red_class !== this.ownerClass) throw new Error("Phiếu của lớp khác chỉ được xem trực tuyến.")
     const local = await dutyStorage.findSessionByRouteId(this.ownerClass, Number(raw.id))
     const activeOperations = await dutyStorage.listOperations(this.ownerClass)
+    const hasPendingChanges = Boolean(local && activeOperations.some((item) => item.clientId === local.clientId))
     const hasPendingSignature = Boolean(local && activeOperations.some((item) =>
       item.clientId === local.clientId && item.kind === "sign",
     ))
@@ -306,7 +309,7 @@ export class OfflineDutyRepository {
     const week = rawWeek || local?.week || bootstrap?.week
     if (!week) throw new Error("DUTY_WEEK_MISSING")
 
-    const remoteViolations: OfflineDutyViolation[] = rawViolations.map((item) => ({
+    const remoteViolations: OfflineDutyViolation[] = (rawViolations || []).map((item) => ({
       id: Number(item.id),
       serverId: Number(item.id),
       clientId: typeof item.client_id === "string" ? item.client_id : undefined,
@@ -318,7 +321,9 @@ export class OfflineDutyRepository {
     }))
     const pendingLocal = (local?.violations || []).filter((item) => !item.serverId)
     const remoteClientIds = new Set(remoteViolations.map((item) => item.clientId).filter(Boolean))
-    const violations = [...remoteViolations, ...pendingLocal.filter((item) => !item.clientId || !remoteClientIds.has(item.clientId))]
+    const violations = local && (rawViolations === undefined || hasPendingChanges)
+      ? local.violations
+      : [...remoteViolations, ...pendingLocal.filter((item) => !item.clientId || !remoteClientIds.has(item.clientId))]
     const next: OfflineDutySession = {
       clientId,
       ownerClass: this.ownerClass,
@@ -328,13 +333,13 @@ export class OfflineDutyRepository {
       redClass: raw.red_class,
       dutyClass: raw.duty_class,
       week,
-      status: hasPendingSignature ? "signed" : raw.status,
+      status: hasPendingChanges && local ? local.status : raw.status,
       createdAt: raw.created_at || local?.createdAt || nowIso(),
       updatedAt: nowIso(),
-      signedAt: hasPendingSignature ? local?.signedAt || null : raw.signed_at || null,
+      signedAt: hasPendingChanges ? local?.signedAt || null : raw.signed_at || null,
       signatureSignedAt: hasPendingSignature ? local?.signatureSignedAt || null : raw.signature_signed_at || null,
       signaturePhotoPath: raw.signature_photo_path || local?.signaturePhotoPath || null,
-      signatureSvg: raw.signature_svg || local?.signatureSvg || null,
+      signatureSvg: hasPendingSignature ? local?.signatureSvg || null : raw.signature_svg || local?.signatureSvg || null,
       confirmationMethod: (raw.confirmation_method as OfflineDutySession["confirmationMethod"]) || local?.confirmationMethod || null,
       bonusPoints: Number(raw.bonus_points || 0),
       violations,
