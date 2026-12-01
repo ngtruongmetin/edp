@@ -4,7 +4,10 @@ import { api } from "../../api/api"
 
 import Navbar from "../../components/Navbar"
 import Footer from "../../components/Footer"
-import { formatDutyStatus, formatRevisionAction } from "../../utils/dutyFormat"
+import DutyEvidencePanel from "../../components/DutyEvidencePanel"
+import SignatureDisplay from "../../components/SignatureDisplay"
+import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from "../../utils/dutyFormat"
+import { violationQuantityLabel } from "../../utils/dutyViolations"
 import { usePageTitle } from "../../utils/usePageTitle"
 
 type SessionRow = {
@@ -16,6 +19,8 @@ type SessionRow = {
   status: string
   signed_at: string | null
   signature_photo_path: string | null
+  signature_svg?: string | null
+  confirmation_method?: string | null
   total_score: number
 }
 
@@ -37,7 +42,9 @@ type Detail = {
   }>
   signatures?: Array<{
     id: number
-    photo_path: string
+    photo_path: string | null
+    signature_svg?: string | null
+    confirmation_method?: string | null
     signed_at: string
   }>
 }
@@ -99,19 +106,19 @@ export default function AdminDutyDay() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div className="min-h-screen flex flex-col bg-[radial-gradient(circle_at_top,#edf5ff_0%,#f8fbff_34%,#f3f6fb_100%)]">
       <Navbar />
 
       <div className="flex-1 max-w-5xl mx-auto w-full px-4 pt-6 pb-10 space-y-5">
         <div className="text-sm text-gray-500 flex items-center gap-2">
           <Link to="/admin/dashboard" className="hover:text-[#2e77df]">
-            Dashboard
+            Bảng điều khiển
           </Link>
           <span>/</span>
           <span className="font-medium text-gray-700">Phiếu trực theo ngày</span>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
           <div className="flex flex-col sm:flex-row sm:items-center gap-3">
             <div>
               <div className="text-xl font-semibold text-gray-900">Phiếu trực</div>
@@ -140,11 +147,11 @@ export default function AdminDutyDay() {
         </div>
 
         {loading ? (
-          <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+          <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
             <div className="text-sm text-gray-600">Đang tải dữ liệu...</div>
           </div>
         ) : (
-          <div className="rounded-3xl bg-white p-0 shadow-sm ring-1 ring-blue-50 overflow-hidden">
+          <div className="edp-glass-panel rounded-[32px] p-0 overflow-hidden">
             <div className="px-5 py-4 flex items-center">
               <div className="text-sm font-semibold text-gray-900">
                 {sessions.length} phiếu
@@ -183,10 +190,14 @@ export default function AdminDutyDay() {
                       </div>
                       <div className="shrink-0 flex flex-col items-end gap-2">
                         {badge(s.status)}
-                        {s.signature_photo_path ? (
+                        {s.signature_svg ? (
                           <span className="text-[11px] text-gray-500">
-                            Có ảnh
+                            Đã ký tay
                           </span>
+                        ) : s.confirmation_method === "legacy_photo" ? (
+                          <span className="text-[11px] text-gray-500">Ảnh chụp khuôn mặt</span>
+                        ) : s.confirmation_method === "admin_override" ? (
+                          <span className="text-[11px] text-gray-500">Admin</span>
                         ) : null}
                       </div>
                     </div>
@@ -244,18 +255,16 @@ export default function AdminDutyDay() {
                   </div>
 
                   <div className="overflow-hidden rounded-2xl ring-1 ring-blue-100 bg-slate-50">
-                    {detail.session.signature_photo_path ? (
-                      <img
-                        src={detail.session.signature_photo_path}
-                        alt="signature"
-                        className="w-full"
-                      />
+                    {detail.session.signature_svg ? (
+                      <SignatureDisplay svg={detail.session.signature_svg} />
                     ) : (
                       <div className="h-40 flex items-center justify-center text-sm text-gray-500">
-                        Chưa có ảnh ký
+                        {detail.session.confirmation_method === "legacy_photo" ? "Đã xác nhận bằng ảnh chụp khuôn mặt" : detail.session.confirmation_method === "admin_override" ? "Admin override" : "Chưa có chữ ký"}
                       </div>
                     )}
                   </div>
+
+                  <DutyEvidencePanel sessionId={Number(detail.session.id)} readOnly />
 
                   <div className="space-y-2">
                     <div className="text-sm font-semibold text-gray-900">
@@ -275,7 +284,7 @@ export default function AdminDutyDay() {
                             {v.name}
                           </div>
                           <div className="mt-0.5 text-xs text-gray-500">
-                            {v.category} | x{v.quantity} ({v.score_delta})
+                            {v.category} | {violationQuantityLabel(v)} ({v.score_delta})
                           </div>
                           {v.note ? (
                             <div className="mt-1 text-xs text-gray-600">
@@ -298,9 +307,11 @@ export default function AdminDutyDay() {
                           className="rounded-2xl border border-blue-100 bg-white px-4 py-3"
                         >
                           <div className="text-xs text-gray-500">{r.created_at}</div>
+                          <div className="text-xs text-gray-500">{r.actor_role === "unknown" ? "Chưa xác định (log cũ)" : r.actor_role || "Hệ thống"}</div>
                           <div className="text-sm font-semibold text-gray-900">
                             {formatRevisionAction(r.action)}
                           </div>
+                          {formatRevisionDetails(r) && <div className="mt-1 text-xs text-gray-600">{formatRevisionDetails(r)}</div>}
                         </div>
                       ))
                     ) : (
@@ -319,11 +330,11 @@ export default function AdminDutyDay() {
                           className="rounded-2xl border border-blue-100 bg-white px-4 py-3"
                         >
                           <div className="text-xs text-gray-500">{s.signed_at}</div>
-                          {s.photo_path ? (
+                          {s.signature_svg ? (
                             <div className="mt-2 overflow-hidden rounded-2xl ring-1 ring-blue-100 bg-slate-50">
-                              <img src={s.photo_path} className="w-full" />
+                              <SignatureDisplay svg={s.signature_svg} />
                             </div>
-                          ) : null}
+                          ) : <div className="mt-2 text-xs text-gray-500">{s.confirmation_method === "legacy_photo" ? "Đã xác nhận bằng ảnh chụp khuôn mặt" : s.confirmation_method === "admin_override" ? "Admin override" : "Không có chữ ký"}</div>}
                         </div>
                       ))
                     ) : (

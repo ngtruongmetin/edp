@@ -1,11 +1,21 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { useOutletContext } from "react-router-dom"
 import toast from "react-hot-toast"
 
 import { api } from "../../api/api"
+import { useAuth } from "../../auth/AuthContext"
 import Navbar from "../../components/Navbar"
+import SignatureDisplay from "../../components/SignatureDisplay"
 import Footer from "../../components/Footer"
+import AbsenceEvidencePanel from "../../components/AbsenceEvidencePanel"
+import DutyPeriodSelector, { type DutyPeriodTree } from "../../components/DutyPeriodSelector"
+import DutyPeriodSummaryCard, { type DutyPeriodSummary } from "../../components/DutyPeriodSummaryCard"
+import GvcnWeeklyAiReportModal from "../../components/gvcn/GvcnWeeklyAiReportModal"
+import { GVCN_WEEKLY_SUMMARY_TASK, requestGvcnAiReport, type GvcnAiReport } from "../../services/gvcnAiAssistant"
 import { formatDutyStatus } from "../../utils/dutyFormat"
+import { effectiveViolationScore, violationQuantityLabel } from "../../utils/dutyViolations"
+import { getApiErrorMessage } from "../../utils/getApiErrorMessage"
+import { buildDashboardCacheKey, getCachedDashboard, setCachedDashboard } from "../../utils/offlineCache"
 import { usePageTitle } from "../../utils/usePageTitle"
 
 type Week = {
@@ -13,7 +23,12 @@ type Week = {
   week_number: number
   start_date: string
   end_date: string
+  start_datetime?: string
+  end_datetime?: string
   closed_at?: string | null
+  base_points?: number
+  month_key?: string
+  semester_key?: string
 }
 
 type Session = {
@@ -27,33 +42,238 @@ type Session = {
   violation_score: number
   bonus_points: number
   signature_photo_path?: string | null
+  signature_svg?: string | null
+  confirmation_method?: string | null
 }
 
-type ScoreRow = {
-  class_name: string
-  score: number
-  updated_at?: string | null
+type DashboardSnapshot = {
+  periodTree: DutyPeriodTree | null
+  weeks: Week[]
+  semesterKey: string
+  monthKey: string
+  weekId: number | null
+  week: Week | null
+  sessions: Session[]
+  summary: DutyPeriodSummary | null
+}
+
+type FabPosition = {
+  x: number
+  y: number
+}
+
+const FAB_SIZE = 64
+const FAB_MARGIN = 16
+const FAB_STORAGE_KEY = "edp:gvcn-ai-fab-position:v1"
+
+function AssistantIcon() {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M12 3l1.8 4.7L18.5 9l-4.7 1.3L12 15l-1.8-4.7L5.5 9l4.7-1.3L12 3Z" />
+      <path d="m18 15 .9 2.1L21 18l-2.1.9L18 21l-.9-2.1L15 18l2.1-.9L18 15Z" />
+    </svg>
+  )
+}
+
+function clampFabPosition(position: FabPosition): FabPosition {
+  const viewport = window.visualViewport
+  const width = viewport?.width ?? window.innerWidth
+  const height = viewport?.height ?? window.innerHeight
+  const topInset = width <= 768 ? 88 : 24
+  const bottomInset = width <= 768 ? 112 : 24
+  const minX = FAB_MARGIN
+  const maxX = Math.max(FAB_MARGIN, width - FAB_SIZE - FAB_MARGIN)
+  const minY = topInset
+  const maxY = Math.max(topInset, height - FAB_SIZE - bottomInset)
+
+  return {
+    x: Math.min(Math.max(position.x, minX), maxX),
+    y: Math.min(Math.max(position.y, minY), maxY),
+  }
+}
+
+function getDefaultFabPosition(): FabPosition {
+  const viewport = window.visualViewport
+  const width = viewport?.width ?? window.innerWidth
+  const height = viewport?.height ?? window.innerHeight
+
+  return clampFabPosition({
+    x: width - FAB_SIZE - FAB_MARGIN,
+    y: height * 0.45,
+  })
+}
+
+function GvcnFloatingAssistantFab({ onOpen, disabled }: { onOpen: () => void; disabled: boolean }) {
+  const [position, setPosition] = useState<FabPosition | null>(null)
+  const [isDragging, setIsDragging] = useState(false)
+  const dragStateRef = useRef({
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    offsetX: 0,
+    offsetY: 0,
+    moved: false,
+  })
+  const frameRef = useRef<number | null>(null)
+  const pendingPositionRef = useRef<FabPosition | null>(null)
+
+  useEffect(() => {
+    let nextPosition = getDefaultFabPosition()
+    try {
+      const saved = window.localStorage.getItem(FAB_STORAGE_KEY)
+      if (saved) nextPosition = clampFabPosition(JSON.parse(saved) as FabPosition)
+    } catch (err) {
+      console.error(err)
+    }
+    setPosition(nextPosition)
+  }, [])
+
+  useEffect(() => {
+    const handleViewportChange = () => {
+      setPosition((current) => {
+        const next = clampFabPosition(current ?? getDefaultFabPosition())
+        window.localStorage.setItem(FAB_STORAGE_KEY, JSON.stringify(next))
+        return next
+      })
+    }
+
+    window.addEventListener("resize", handleViewportChange)
+    window.addEventListener("orientationchange", handleViewportChange)
+    window.visualViewport?.addEventListener("resize", handleViewportChange)
+    window.visualViewport?.addEventListener("scroll", handleViewportChange)
+    return () => {
+      window.removeEventListener("resize", handleViewportChange)
+      window.removeEventListener("orientationchange", handleViewportChange)
+      window.visualViewport?.removeEventListener("resize", handleViewportChange)
+      window.visualViewport?.removeEventListener("scroll", handleViewportChange)
+    }
+  }, [])
+
+  useEffect(() => () => {
+    if (frameRef.current != null) window.cancelAnimationFrame(frameRef.current)
+  }, [])
+
+  if (!position) return null
+
+  const schedulePosition = (next: FabPosition) => {
+    pendingPositionRef.current = next
+    if (frameRef.current != null) return
+    frameRef.current = window.requestAnimationFrame(() => {
+      frameRef.current = null
+      if (pendingPositionRef.current) setPosition(pendingPositionRef.current)
+    })
+  }
+
+  const commitPosition = (next: FabPosition) => {
+    setPosition(next)
+    window.localStorage.setItem(FAB_STORAGE_KEY, JSON.stringify(next))
+  }
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (disabled) return
+    const rect = event.currentTarget.getBoundingClientRect()
+    dragStateRef.current = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      offsetX: event.clientX - rect.left,
+      offsetY: event.clientY - rect.top,
+      moved: false,
+    }
+    event.currentTarget.setPointerCapture(event.pointerId)
+    setIsDragging(true)
+  }
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (dragStateRef.current.pointerId !== event.pointerId) return
+    const deltaX = event.clientX - dragStateRef.current.startX
+    const deltaY = event.clientY - dragStateRef.current.startY
+    if (!dragStateRef.current.moved && Math.hypot(deltaX, deltaY) > 6) dragStateRef.current.moved = true
+    schedulePosition(clampFabPosition({
+      x: event.clientX - dragStateRef.current.offsetX,
+      y: event.clientY - dragStateRef.current.offsetY,
+    }))
+  }
+
+  const handlePointerUp = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (dragStateRef.current.pointerId !== event.pointerId) return
+    event.currentTarget.releasePointerCapture(event.pointerId)
+
+    const current = pendingPositionRef.current ?? position
+    const viewport = window.visualViewport
+    const width = viewport?.width ?? window.innerWidth
+    const snapped = clampFabPosition({
+      x: current.x + FAB_SIZE / 2 < width / 2 ? FAB_MARGIN : width - FAB_SIZE - FAB_MARGIN,
+      y: current.y,
+    })
+    const wasDragged = dragStateRef.current.moved
+    dragStateRef.current.pointerId = -1
+    pendingPositionRef.current = null
+    commitPosition(snapped)
+    setIsDragging(false)
+
+    if (!wasDragged) onOpen()
+  }
+
+  const handlePointerCancel = () => {
+    dragStateRef.current.pointerId = -1
+    pendingPositionRef.current = null
+    setIsDragging(false)
+    setPosition((current) => {
+      const next = clampFabPosition(current ?? getDefaultFabPosition())
+      window.localStorage.setItem(FAB_STORAGE_KEY, JSON.stringify(next))
+      return next
+    })
+  }
+
+  return (
+    <button
+      type="button"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerCancel}
+      disabled={disabled}
+      className={`fixed z-40 flex h-16 w-16 items-center justify-center rounded-full border border-white/45 bg-white/24 text-[#2e77df] backdrop-blur-2xl shadow-[0_18px_45px_rgba(46,119,223,0.22),inset_0_1px_0_rgba(255,255,255,0.65)] transition-[transform,left,top,box-shadow] duration-300 ease-out ${isDragging
+          ? "scale-110 shadow-[0_28px_56px_rgba(46,119,223,0.28),inset_0_1px_0_rgba(255,255,255,0.72)]"
+          : "active:scale-[0.97]"
+        } disabled:cursor-not-allowed disabled:opacity-55`}
+      style={{ left: position.x, top: position.y, touchAction: "none" }}
+      aria-label="Mở phân tích nề nếp bằng AI"
+    >
+      <div className="absolute inset-[4px] rounded-full bg-gradient-to-br from-white/48 via-white/10 to-[#2e77df]/14" />
+      <div className="relative flex flex-col items-center gap-0.5">
+        <AssistantIcon />
+        <span className="text-[11px] font-semibold leading-none">AI</span>
+      </div>
+    </button>
+  )
 }
 
 export default function GvcnDashboard() {
   usePageTitle("EDP | Giáo viên chủ nhiệm")
+  const { user: authUser, isOffline } = useAuth()
   const context = useOutletContext<any>()
   const user = context?.user
-  const setShowChangePassword = context?.setShowChangePassword as
-    | ((open: boolean) => void)
-    | undefined
-
   const [time, setTime] = useState("")
   const [todayDate, setTodayDate] = useState("")
 
   const [weeks, setWeeks] = useState<Week[]>([])
+  const [periodTree, setPeriodTree] = useState<DutyPeriodTree | null>(null)
+  const [semesterKey, setSemesterKey] = useState("")
+  const [monthKey, setMonthKey] = useState("")
   const [weekId, setWeekId] = useState<number | null>(null)
   const [week, setWeek] = useState<Week | null>(null)
   const [sessions, setSessions] = useState<Session[]>([])
   const [loading, setLoading] = useState(true)
 
-  const [summary, setSummary] = useState<{ closed_at: string | null; scores: ScoreRow[] } | null>(null)
+  const [summary, setSummary] = useState<DutyPeriodSummary | null>(null)
   const [summaryLoading, setSummaryLoading] = useState(false)
+  const [aiReport, setAiReport] = useState<GvcnAiReport | null>(null)
+  const [aiDialogOpen, setAiDialogOpen] = useState(false)
+  const [aiLoading, setAiLoading] = useState(false)
+  const [aiRegenerating, setAiRegenerating] = useState(false)
+  const [aiError, setAiError] = useState("")
 
   const [detailId, setDetailId] = useState<number | null>(null)
   const [detail, setDetail] = useState<any>(null)
@@ -75,38 +295,116 @@ export default function GvcnDashboard() {
   }, [])
 
   useEffect(() => {
-    if (user?.class_name) {
-      loadWeeks()
+    async function loadCachedSnapshot() {
+      try {
+        const cacheKey = buildDashboardCacheKey(authUser)
+        const cached = await getCachedDashboard<DashboardSnapshot>(cacheKey)
+
+        if (!cached) {
+          setLoading(false)
+          setSummaryLoading(false)
+          return
+        }
+
+        setPeriodTree(cached.periodTree || null)
+        setWeeks(cached.weeks || [])
+        setSemesterKey(cached.semesterKey || "")
+        setMonthKey(cached.monthKey || "")
+        setWeekId(cached.weekId ?? null)
+        setWeek(cached.week || null)
+        setSessions(cached.sessions || [])
+        setSummary(cached.summary || null)
+      } catch (err) {
+        console.error(err)
+      } finally {
+        if (isOffline) {
+          setLoading(false)
+          setSummaryLoading(false)
+        }
+      }
     }
-  }, [user?.class_name])
+
+    void loadCachedSnapshot()
+  }, [authUser, isOffline])
 
   useEffect(() => {
+    if (user?.class_name && !isOffline) {
+      loadWeeks()
+    }
+  }, [user?.class_name, isOffline])
+
+  useEffect(() => {
+    if (isOffline) return
     if (weekId) {
       loadWeekSessions(weekId)
       loadWeekSummary(weekId)
+      return
     }
-  }, [weekId])
+
+    setWeek(null)
+    setSessions([])
+    if (monthKey) {
+      loadPeriodSummary("month", monthKey)
+      return
+    }
+    if (semesterKey) {
+      loadPeriodSummary("semester", semesterKey)
+      return
+    }
+    const yearKey = periodTree?.school_year?.year_key
+    if (yearKey) {
+      loadPeriodSummary("year", yearKey)
+    }
+  }, [weekId, monthKey, semesterKey, periodTree?.school_year?.year_key, isOffline])
+
+  useEffect(() => {
+    if (!weeks.length && !week && !sessions.length && !summary) return
+
+    const cacheKey = buildDashboardCacheKey(authUser)
+
+    void setCachedDashboard(cacheKey, {
+      periodTree,
+      weeks,
+      semesterKey,
+      monthKey,
+      weekId,
+      week,
+      sessions,
+      summary,
+    })
+  }, [authUser, periodTree, weeks, semesterKey, monthKey, weekId, week, sessions, summary])
 
   async function loadWeeks() {
     try {
-      const res = await api.get("/duty/gvcn/weeks")
-      const list: Week[] = res.data.weeks || []
+      const res = await api.get("/duty/gvcn/period-tree")
+      const tree = res.data as DutyPeriodTree
+      const list: Week[] = (tree.semesters || []).flatMap((semester) =>
+        (semester.months || []).flatMap((month) =>
+          (month.weeks || []).map((week) => ({
+            ...week,
+            month_key: month.month_key,
+            semester_key: semester.semester_key,
+          })),
+        ),
+      )
+      setPeriodTree(tree)
       setWeeks(list)
 
-      const today = new Date()
-      const todayIso = [
-        today.getFullYear(),
-        String(today.getMonth() + 1).padStart(2, "0"),
-        String(today.getDate()).padStart(2, "0"),
-      ].join("-")
-
-      const current = list.find((w) => w.start_date <= todayIso && todayIso <= w.end_date)
-      const defaultWeekId = current?.id ?? list[0]?.id ?? null
+      const latest = [...list].sort((a, b) => {
+        const dateDiff = new Date(b.start_date).getTime() - new Date(a.start_date).getTime()
+        return dateDiff || Number(b.week_number) - Number(a.week_number) || Number(b.id) - Number(a.id)
+      })[0]
+      const defaultWeekId = latest?.id ?? null
+      const defaultWeek = list.find((item) => item.id === defaultWeekId) || null
+      const latestSemester = [...(tree.semesters || [])].sort((a, b) => b.semester_number - a.semester_number || b.id - a.id)[0]
+      setSemesterKey(defaultWeek?.semester_key || latestSemester?.semester_key || "")
+      const selectedSemester = tree.semesters?.find((item) => item.semester_key === (defaultWeek?.semester_key || latestSemester?.semester_key))
+      const latestMonth = [...(selectedSemester?.months || [])].sort((a, b) => b.month_number - a.month_number || b.id - a.id)[0]
+      setMonthKey(defaultWeek?.month_key || latestMonth?.month_key || "")
       setWeekId(defaultWeekId)
     } catch (err: any) {
       console.error(err)
-      const msg = err?.response?.data?.error || "Không thể tải danh sách tuần"
-      toast.error(msg)
+      toast.error(getApiErrorMessage(err, "Không thể tải cây thời gian"))
     }
   }
 
@@ -114,7 +412,14 @@ export default function GvcnDashboard() {
     try {
       setLoading(true)
       const res = await api.get(`/duty/gvcn/week/${id}`)
-      setWeek(res.data.week || null)
+      setWeek(
+        res.data.week
+          ? {
+            ...res.data.week,
+            base_points: Number(res.data.base_points || 120),
+          }
+          : null,
+      )
       setSessions(res.data.sessions || [])
     } catch (err: any) {
       console.error(err)
@@ -129,10 +434,7 @@ export default function GvcnDashboard() {
     try {
       setSummaryLoading(true)
       const res = await api.get(`/duty/gvcn/week/${id}/summary`)
-      setSummary({
-        closed_at: res.data.closed_at || null,
-        scores: res.data.scores || [],
-      })
+      setSummary(res.data)
     } catch (err: any) {
       console.error(err)
       const msg = err?.response?.data?.error || "Không thể tải xếp hạng tuần"
@@ -142,7 +444,91 @@ export default function GvcnDashboard() {
     }
   }
 
+  async function loadPeriodSummary(type: "month" | "semester" | "year", key: string) {
+    try {
+      setSummaryLoading(true)
+      const res = await api.get(`/duty/gvcn/${type}/${encodeURIComponent(key)}/summary`)
+      setSummary(res.data)
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Không thể tải tổng kết"))
+      setSummary(null)
+    } finally {
+      setSummaryLoading(false)
+    }
+  }
+
+  function handleSemesterChange(value: string) {
+    setSemesterKey(value)
+    setMonthKey("")
+    setWeekId(null)
+    setWeek(null)
+    setSessions([])
+    setAiDialogOpen(false)
+    setAiReport(null)
+    setAiError("")
+  }
+
+  function handleMonthChange(value: string) {
+    setMonthKey(value)
+    setWeekId(null)
+    setWeek(null)
+    setSessions([])
+    setAiDialogOpen(false)
+    setAiReport(null)
+    setAiError("")
+  }
+
+  function handleWeekChange(value: number | null) {
+    setWeekId(value)
+    if (!value) {
+      setWeek(null)
+      setSessions([])
+    }
+    setAiDialogOpen(false)
+    setAiReport(null)
+    setAiError("")
+  }
+
+  async function requestAiReport(force = false) {
+    if (!weekId) return
+    if (isOffline) {
+      toast("Phân tích AI cần kết nối mạng")
+      return
+    }
+
+    setAiError("")
+    if (force) setAiRegenerating(true)
+    else setAiLoading(true)
+
+    try {
+      const report = await requestGvcnAiReport({
+        task: GVCN_WEEKLY_SUMMARY_TASK,
+        weekId,
+        classId: authUser?.class_id,
+        force,
+      })
+      setAiReport(report)
+    } catch (err) {
+      console.error(err)
+      setAiError(getApiErrorMessage(err, "Không thể phân tích dữ liệu nề nếp"))
+    } finally {
+      if (force) setAiRegenerating(false)
+      else setAiLoading(false)
+    }
+  }
+
+  function openAiReport() {
+    if (!weekId) return
+    setAiDialogOpen(true)
+    void requestAiReport()
+  }
+
   async function openDetail(id: number) {
+    if (isOffline) {
+      toast("Chi tiết phiếu cần kết nối mạng")
+      return
+    }
+
     setDetailId(id)
     setDetail(null)
     try {
@@ -161,12 +547,6 @@ export default function GvcnDashboard() {
     return `${d}/${m}/${y}`
   }
 
-  function classGrade(name?: string) {
-    const n = String(name || "").trim().toUpperCase()
-    const g = parseInt(n, 10)
-    return Number.isFinite(g) ? g : null
-  }
-
   function weekday(dateStr: string) {
     if (!dateStr) return ""
     const [y, m, d] = dateStr.split("-").map(Number)
@@ -175,38 +555,16 @@ export default function GvcnDashboard() {
   }
 
   const weekScoreStats = useMemo(() => {
-    const signedSessions = sessions.filter((s) => s.status === "signed")
-
-    const signedViolationNet = signedSessions.reduce(
-      (sum, s) => sum + Number(s.violation_score || 0),
-      0,
-    )
-
-    const signedDailyBonus = signedSessions.reduce(
-      (sum, s) => sum + Number(s.bonus_points || 0),
-      0,
-    )
-
-    const basePoints = 120
-
-    const myClosedWeekTotal = Number(
-      (summary?.scores || []).find((r) => r.class_name === user?.class_name)?.score || 0,
-    )
-
-    const weeklyBonusFromClosedSummary = summary?.closed_at
-      ? myClosedWeekTotal - (basePoints + signedViolationNet + signedDailyBonus)
-      : 0
-
-    const total = basePoints + signedViolationNet + signedDailyBonus + weeklyBonusFromClosedSummary
-    const minus = Math.max(0, -signedViolationNet)
-    const plus = total + minus
-
+    const mine = summary?.my_summary
     return {
-      plus,
-      minus,
-      total,
+      plus: Number(mine?.plus_points || 0),
+      minus: Number(mine?.minus_points || 0),
+      total: Number(mine?.total_score ?? mine?.score ?? 0),
     }
-  }, [sessions, summary, user?.class_name])
+  }, [summary])
+
+  const periodLabel = weekId ? "tuần" : monthKey ? "tháng" : semesterKey ? "học kỳ" : "năm học"
+  const summaryTitle = `Tổng kết ${periodLabel}`
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50">
@@ -215,14 +573,8 @@ export default function GvcnDashboard() {
       <div className="flex-1 max-w-md mx-auto w-full px-4 pt-5 pb-10 space-y-5">
         <div className="rounded-3xl bg-gradient-to-br from-[#2e77df] via-[#2b6fd0] to-[#1f5fc0] text-white shadow-lg">
           <div className="px-6 pt-6 pb-5">
-            <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
               <div className="text-sm opacity-90">Xin chào thầy/cô</div>
-              <button
-                onClick={() => setShowChangePassword?.(true)}
-                className="rounded-xl bg-white/20 px-4 py-2 text-sm font-semibold hover:bg-white/30 transition"
-              >
-                Cài đặt
-              </button>
             </div>
 
             <div className="mt-1 text-2xl font-semibold tracking-tight">
@@ -250,7 +602,7 @@ export default function GvcnDashboard() {
               </div>
 
               <div className="rounded-2xl bg-white/10 px-4 py-3">
-                <div className="text-xs opacity-80">Tổng điểm tuần</div>
+                <div className="text-xs opacity-80">Tổng điểm {periodLabel}</div>
                 <div className="mt-0.5 text-lg font-semibold">
                   {weekScoreStats.total > 0 ? `+${weekScoreStats.total}` : String(weekScoreStats.total)}
                 </div>
@@ -259,138 +611,109 @@ export default function GvcnDashboard() {
           </div>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
-          <div className="text-sm text-gray-600">Chọn tuần</div>
-          <select
-            value={weekId ?? ""}
-            onChange={(e) => setWeekId(Number(e.target.value))}
-            className="mt-2 w-full rounded-2xl border border-blue-100 bg-white px-3 py-2.5 text-sm shadow-sm outline-none focus:border-[#2e77df]"
-          >
-            {weeks.map((w) => (
-              <option key={w.id} value={w.id}>
-                Tuần {w.week_number} ({formatDateVN(w.start_date)} - {formatDateVN(w.end_date)})
-              </option>
-            ))}
-          </select>
-          {week && (
-            <div className="mt-2 text-xs text-gray-500">
-              {formatDateVN(week.start_date)} - {formatDateVN(week.end_date)}
-            </div>
-          )}
-        </div>
+        <DutyPeriodSelector
+          tree={periodTree}
+          semesterKey={semesterKey}
+          monthKey={monthKey}
+          weekId={weekId}
+          onSemesterChange={handleSemesterChange}
+          onMonthChange={handleMonthChange}
+          onWeekChange={handleWeekChange}
+          formatDate={formatDateVN}
+        />
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
-          <div className="flex items-center gap-3">
-            <div className="text-sm font-semibold text-gray-900">Phiếu trong tuần</div>
-            <div className="ml-auto text-xs text-gray-500">{sessions.length} phiếu</div>
-          </div>
+        <AbsenceEvidencePanel week={week} disabled={isOffline} />
 
-          {loading ? (
-            <div className="mt-3 text-sm text-gray-600">Đang tải...</div>
-          ) : sessions.length === 0 ? (
-            <div className="mt-3 text-sm text-gray-600">
-              Chưa có phiếu trực cho lớp thầy/cô trong tuần này.
+        {weekId ? (
+          <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+            <div className="flex items-center gap-3">
+              <div className="text-sm font-semibold text-gray-900">Phiếu trong tuần</div>
+              <div className="ml-auto text-xs text-gray-500">{sessions.length} phiếu</div>
             </div>
-          ) : (
-            <div className="mt-3 space-y-2">
-              {sessions.map((s) => (
-                <button
-                  key={s.id}
-                  onClick={() => openDetail(s.id)}
-                  className="w-full rounded-2xl border border-blue-100 bg-white px-4 py-3 text-left shadow-sm hover:bg-slate-50 transition"
-                >
-                  <div className="flex items-start gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[15px] font-semibold text-gray-900">
-                        {weekday(s.date)} {formatDateVN(s.date)}: {s.red_class} trực
-                      </div>
-                      <div className="mt-0.5 text-xs text-gray-500">
-                        Tổng điểm:{" "}
-                        <span
-                          className={`font-semibold ${
-                            Number(s.total_score) >= 0 ? "text-emerald-700" : "text-red-600"
-                          }`}
-                        >
-                          {Number(s.total_score) > 0 ? `+${s.total_score}` : String(s.total_score)}
-                        </span>{" "}
-                        | Vi phạm:{" "}
-                        <span className="font-semibold text-gray-700">
-                          {Number(s.violation_score) > 0
-                            ? `+${s.violation_score}`
-                            : String(s.violation_score)}
-                        </span>{" "}
-                        | Điểm cộng:{" "}
-                        <span className="font-semibold text-[#2e77df]">+{s.bonus_points || 0}</span>
-                      </div>
-                    </div>
-                    <div className="shrink-0">
-                      {s.status === "signed" ? (
-                        <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
-                          Đã ký
-                        </span>
-                      ) : (
-                        <span className="rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700">
-                          Nháp
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
-          <div className="flex items-center gap-3">
-            <div className="text-sm font-semibold text-gray-900">Xếp hạng tuần (theo khối)</div>
-            {summary?.closed_at ? (
-              <div className="ml-auto text-xs text-gray-500">Đã tổng kết</div>
+            {loading ? (
+              <div className="mt-3 text-sm text-gray-600">Đang tải...</div>
+            ) : sessions.length === 0 ? (
+              <div className="mt-3 text-sm text-gray-600">
+                Chưa có phiếu trực cho lớp thầy/cô trong tuần này.
+              </div>
             ) : (
-              <div className="ml-auto text-xs text-gray-500">Chưa tổng kết</div>
+              <div className="mt-3 space-y-2">
+                {sessions.map((s) => (
+                  <button
+                    key={s.id}
+                    onClick={() => openDetail(s.id)}
+                    className="w-full rounded-2xl border border-blue-100 bg-white px-4 py-3 text-left shadow-sm hover:bg-slate-50 transition"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[15px] font-semibold text-gray-900">
+                          {weekday(s.date)} {formatDateVN(s.date)}: {s.red_class} trực
+                        </div>
+                        <div className="mt-0.5 text-xs text-gray-500">
+                          Tổng điểm:{" "}
+                          <span
+                            className={`font-semibold ${Number(s.total_score) >= 0 ? "text-emerald-700" : "text-red-600"
+                              }`}
+                          >
+                            {Number(s.total_score) > 0 ? `+${s.total_score}` : String(s.total_score)}
+                          </span>{" "}
+                          | Vi phạm:{" "}
+                          <span className="font-semibold text-gray-700">
+                            {Number(s.violation_score) > 0
+                              ? `+${s.violation_score}`
+                              : String(s.violation_score)}
+                          </span>{" "}
+                          | Điểm cộng:{" "}
+                          <span className="font-semibold text-[#2e77df]">+{s.bonus_points || 0}</span>
+                        </div>
+                      </div>
+                      <div className="shrink-0">
+                        {s.status === "signed" ? (
+                          <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
+                            Đã ký
+                          </span>
+                        ) : (
+                          <span className="rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700">
+                            Nháp
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                ))}
+              </div>
             )}
           </div>
+        ) : null}
 
-          {summaryLoading ? (
-            <div className="mt-3 text-sm text-gray-600">Đang tải...</div>
-          ) : !summary?.closed_at ? (
-            <div className="mt-3 text-sm text-gray-600">
-              Tuần này chưa được tổng kết nên chưa có xếp hạng.
-            </div>
-          ) : summary.scores.length === 0 ? (
-            <div className="mt-3 text-sm text-gray-600">Chưa có dữ liệu xếp hạng.</div>
-          ) : (
-            <div className="mt-3 space-y-2">
-              {summary.scores
-                .filter((s) => {
-                  const g1 = classGrade(s.class_name)
-                  const g2 = classGrade(user?.class_name)
-                  return g1 != null && g2 != null && g1 === g2
-                })
-                .map((s, idx) => (
-                  <div
-                    key={`${s.class_name}-${idx}`}
-                    className={`flex items-center gap-3 rounded-2xl border px-4 py-3 ${
-                      s.class_name === user?.class_name
-                        ? "border-emerald-200 bg-emerald-50"
-                        : "border-blue-100 bg-white"
-                    }`}
-                  >
-                    <div className="w-8 text-sm font-semibold text-gray-500">#{idx + 1}</div>
-                    <div className="min-w-0 flex-1">
-                      <div className="text-[15px] font-semibold text-gray-900">{s.class_name}</div>
-                    </div>
-                    <div className="text-[15px] font-semibold text-gray-900">
-                      {Number(s.score) > 0 ? `+${s.score}` : String(s.score)}
-                    </div>
-                  </div>
-                ))}
-            </div>
-          )}
-        </div>
+        <DutyPeriodSummaryCard
+          title={summaryTitle}
+          summary={summary}
+          loading={summaryLoading}
+          className={user?.class_name}
+        />
       </div>
 
+      {weekId ? (
+        <GvcnFloatingAssistantFab
+          onOpen={openAiReport}
+          disabled={aiLoading || aiRegenerating || isOffline}
+        />
+      ) : null}
+
       <Footer />
+
+      <GvcnWeeklyAiReportModal
+        open={aiDialogOpen}
+        report={aiReport}
+        loading={aiLoading}
+        regenerating={aiRegenerating}
+        error={aiError}
+        weekNumber={week?.week_number ?? weeks.find((item) => item.id === weekId)?.week_number ?? null}
+        onClose={() => setAiDialogOpen(false)}
+        onRegenerate={() => void requestAiReport(true)}
+      />
 
       {detailId != null && (
         <div className="fixed inset-0 z-50">
@@ -421,7 +744,7 @@ export default function GvcnDashboard() {
               <div className="mt-3 max-h-[70vh] overflow-y-auto space-y-4 pb-2">
                 {(() => {
                   const vio = (detail.violations || []).reduce(
-                    (sum: number, v: any) => sum + Number(v.score_delta || 0) * Number(v.quantity || 0),
+                    (sum: number, v: any) => sum + effectiveViolationScore(v),
                     0,
                   )
                   const bonus = Number(detail.session?.bonus_points || 0)
@@ -441,9 +764,8 @@ export default function GvcnDashboard() {
                       <div className="rounded-2xl bg-slate-50 p-3">
                         <div className="text-[11px] text-gray-500">Tổng điểm</div>
                         <div
-                          className={`mt-0.5 text-sm font-semibold ${
-                            total >= 0 ? "text-emerald-700" : "text-red-600"
-                          }`}
+                          className={`mt-0.5 text-sm font-semibold ${total >= 0 ? "text-emerald-700" : "text-red-600"
+                            }`}
                         >
                           {total > 0 ? `+${total}` : String(total)}
                         </div>
@@ -462,11 +784,11 @@ export default function GvcnDashboard() {
                 </div>
 
                 <div className="overflow-hidden rounded-2xl ring-1 ring-blue-100 bg-slate-50">
-                  {detail.session.signature_photo_path ? (
-                    <img src={detail.session.signature_photo_path} className="w-full" />
+                  {detail.session.signature_svg ? (
+                    <SignatureDisplay svg={detail.session.signature_svg} />
                   ) : (
                     <div className="h-40 flex items-center justify-center text-sm text-gray-500">
-                      Chưa có ảnh ký
+                      {detail.session.confirmation_method === "legacy_photo" ? "Đã xác nhận bằng ảnh chụp khuôn mặt" : detail.session.confirmation_method === "admin_override" ? "Admin override" : "Chưa có chữ ký"}
                     </div>
                   )}
                 </div>
@@ -480,9 +802,9 @@ export default function GvcnDashboard() {
                       <div key={v.id} className="rounded-2xl border border-blue-100 bg-white px-4 py-3">
                         <div className="text-[15px] font-semibold text-gray-900">{v.name}</div>
                         <div className="mt-0.5 text-xs text-gray-500">
-                          {v.category} | x{v.quantity} ({v.score_delta})
+                          {v.category} | {violationQuantityLabel(v)} ({v.score_delta})
                         </div>
-                        {v.note ? (
+                        {v.note && !String(v.note).toUpperCase().includes("HẠNG CHÓT") ? (
                           <div className="mt-1 text-xs text-gray-600">Ghi chú: {v.note}</div>
                         ) : null}
                       </div>

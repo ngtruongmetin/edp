@@ -7,6 +7,9 @@ const TABLES_WITH_ID = new Set([
   "classes",
   "rules",
   "admins",
+  "school_years",
+  "semesters",
+  "months",
   "schedule_weeks",
   "accounts",
   "schedule_assignments",
@@ -14,11 +17,15 @@ const TABLES_WITH_ID = new Set([
   "duty_violations",
   "duty_signatures",
   "duty_revision_logs",
+  "duty_evidence_images",
   "daily_bonus",
   "bonus_uploads",
   "timetables",
   "timetable_entries",
   "weekly_scores",
+  "absence_evidences",
+  "absence_evidence_files",
+  "absence_exemption_logs",
 ])
 
 function stripLeadingWhitespace(sql) {

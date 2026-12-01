@@ -1,9 +1,37 @@
 import React from "react"
 import ReactDOM from "react-dom/client"
+import { registerSW } from "virtual:pwa-register"
 import App from "./App"
 import "./index.css"
 
 import { AuthProvider } from "./auth/AuthContext"
+
+let refreshForNewServiceWorker = false
+
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (refreshForNewServiceWorker) return
+    refreshForNewServiceWorker = true
+    window.location.reload()
+  })
+}
+
+const updateSW = registerSW({
+  immediate: true,
+  onNeedRefresh() {
+    void updateSW?.(true)
+  },
+  onRegisteredSW(_swUrl, registration) {
+    if (!registration) return
+
+    const checkForUpdate = () => {
+      void registration.update()
+    }
+
+    checkForUpdate()
+    window.setInterval(checkForUpdate, 60 * 60 * 1000)
+  },
+})
 
 function isZaloWebView() {
   const ua = String(navigator.userAgent || "").toLowerCase()

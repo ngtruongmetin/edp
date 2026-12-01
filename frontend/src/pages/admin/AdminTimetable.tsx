@@ -17,6 +17,7 @@ export default function AdminTimetable() {
 
   const [file, setFile] = useState<File | null>(null)
   const [uploading, setUploading] = useState(false)
+  const [deletingId, setDeletingId] = useState<number | null>(null)
   const [rows, setRows] = useState<TimetableRow[]>([])
   const [selectedId, setSelectedId] = useState<number | null>(null)
   const [className, setClassName] = useState("")
@@ -32,7 +33,9 @@ export default function AdminTimetable() {
       setRows(res.data.timetables || [])
       const firstId = res.data.timetables?.[0]?.id ?? null
       setSelectedId(firstId)
-    } catch {}
+    } catch {
+      // Keep the current timetable view when its initial load is unavailable.
+    }
   }
 
   async function uploadTimetable() {
@@ -58,6 +61,46 @@ export default function AdminTimetable() {
       alert(msg)
     } finally {
       setUploading(false)
+    }
+  }
+
+  async function downloadTemplate() {
+    try {
+      const res = await api.get("/bonus/admin/timetable/template", {
+        responseType: "blob",
+      })
+      const blob = new Blob([res.data], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = "template_timetable.xlsx"
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err: any) {
+      const msg = err?.response?.data?.error || "Không tải được file mẫu"
+      alert(msg)
+    }
+  }
+
+  async function deleteTimetable(row: TimetableRow) {
+    if (!confirm(`Xóa TKB áp dụng từ ${formatDateVN(row.effective_date)} (${row.file_name})? Các TKB khác và sổ đầu bài không bị ảnh hưởng.`)) {
+      return
+    }
+
+    setDeletingId(row.id)
+    try {
+      const res = await api.delete(`/bonus/admin/timetable/${row.id}`)
+      alert(`Đã xóa TKB và ${Number(res.data?.deleted_entries || 0)} dòng chi tiết.`)
+      setLookup([])
+      await load()
+    } catch (err: any) {
+      alert(err?.response?.data?.error || "Không thể xóa TKB")
+    } finally {
+      setDeletingId(null)
     }
   }
 
@@ -97,21 +140,21 @@ export default function AdminTimetable() {
   }
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div className="min-h-screen flex flex-col bg-[radial-gradient(circle_at_top,#edf5ff_0%,#f8fbff_34%,#f3f6fb_100%)]">
       <Navbar />
 
       <div className="flex-1 max-w-6xl mx-auto w-full px-4 pt-6 pb-10 space-y-5">
         <div className="text-sm text-gray-500 flex items-center gap-2">
           <Link to="/admin/dashboard" className="hover:text-[#2e77df]">
-            Dashboard
+            Bảng điều khiển
           </Link>
           <span>/</span>
           <span className="font-medium text-gray-700">Thời khóa biểu</span>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
           <div className="text-xl font-semibold text-gray-900">Nhập thời khóa biểu</div>
-          <div className="mt-2 grid grid-cols-1 lg:grid-cols-[1fr_160px] gap-3">
+          <div className="mt-2 grid grid-cols-1 lg:grid-cols-[1fr_160px_160px] gap-3">
             <div className="w-full">
               <label className="inline-flex h-11 w-full cursor-pointer items-center justify-between rounded-2xl border border-blue-100 bg-white px-4 text-sm font-medium text-gray-700 shadow-sm hover:bg-slate-50">
                 <span>Chọn file thời khóa biểu</span>
@@ -135,12 +178,18 @@ export default function AdminTimetable() {
               disabled={uploading}
               className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white shadow-sm disabled:opacity-50"
             >
-              {uploading ? "Đang upload..." : "Upload TKB"}
+              {uploading ? "Đang tải lên..." : "Tải TKB"}
+            </button>
+            <button
+              onClick={() => void downloadTemplate()}
+              className="rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50"
+            >
+              Tải file mẫu
             </button>
           </div>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
           <div className="text-sm font-semibold text-gray-900">Danh sách thời khóa biểu</div>
           <div className="mt-3 overflow-x-auto">
             <table className="w-full text-sm border-collapse">
@@ -150,12 +199,13 @@ export default function AdminTimetable() {
                   <th className="p-3 border-b text-left">Ngày áp dụng</th>
                   <th className="p-3 border-b text-left">File</th>
                   <th className="p-3 border-b text-left">Tạo lúc</th>
+                  <th className="p-3 border-b text-right">Thao tác</th>
                 </tr>
               </thead>
               <tbody>
                 {rows.length === 0 ? (
                   <tr>
-                    <td colSpan={4} className="p-6 text-center text-gray-500">
+                    <td colSpan={5} className="p-6 text-center text-gray-500">
                       Chưa có thời khóa biểu
                     </td>
                   </tr>
@@ -168,6 +218,15 @@ export default function AdminTimetable() {
                       <td className="p-3 border-b">
                         {r.created_at ? r.created_at.replace("T", " ").slice(0, 19) : ""}
                       </td>
+                      <td className="p-3 border-b text-right">
+                        <button
+                          onClick={() => void deleteTimetable(r)}
+                          disabled={deletingId !== null}
+                          className="rounded-xl bg-red-50 px-3 py-1.5 text-xs font-semibold text-red-700 ring-1 ring-red-200 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {deletingId === r.id ? "Đang xóa..." : "Xóa"}
+                        </button>
+                      </td>
                     </tr>
                   ))
                 )}
@@ -176,7 +235,7 @@ export default function AdminTimetable() {
           </div>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
           <div className="text-sm font-semibold text-gray-900">Tra cứu thời khóa biểu</div>
           <div className="mt-3 grid grid-cols-1 lg:grid-cols-[220px_200px_140px] gap-3">
             <select

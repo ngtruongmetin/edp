@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useState } from "react"
 import { Link } from "react-router-dom"
+import toast from "react-hot-toast"
 import { api } from "../../api/api"
 
 import Navbar from "../../components/Navbar"
 import Footer from "../../components/Footer"
-import { localISODate } from "../../utils/dateLocal"
+import { getApiErrorMessage } from "../../utils/getApiErrorMessage"
+import { effectiveViolationScore } from "../../utils/dutyViolations"
 import { usePageTitle } from "../../utils/usePageTitle"
 
 type Week = {
@@ -12,6 +14,8 @@ type Week = {
   week_number: number
   start_date: string
   end_date: string
+  start_datetime?: string
+  end_datetime?: string
 }
 
 export default function AdminWeeklySummary() {
@@ -24,8 +28,6 @@ export default function AdminWeeklySummary() {
   const [detailClass, setDetailClass] = useState<string | null>(null)
   const [detail, setDetail] = useState<any>(null)
 
-  const today = useMemo(() => localISODate(new Date()), [])
-
   useEffect(() => {
     boot()
   }, [])
@@ -36,10 +38,17 @@ export default function AdminWeeklySummary() {
       const res = await api.get("/schedule/admin")
       const list: Week[] = res.data || []
       setWeeks(list)
-      const current = list.find((x) => x.start_date <= today && x.end_date >= today)
+      const now = new Date()
+      const current = list.find((x) => {
+        const start = new Date((x.start_datetime || `${x.start_date}T00:00:00`).replace(" ", "T"))
+        const end = new Date((x.end_datetime || `${x.end_date}T23:59:59`).replace(" ", "T"))
+        return start <= now && now <= end
+      })
       const id = current?.id ?? (list.length ? list[0].id : null)
       setWeekId(id)
       if (id) await load(id)
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Không tải được danh sách tuần"))
     } finally {
       setLoading(false)
     }
@@ -50,6 +59,8 @@ export default function AdminWeeklySummary() {
     try {
       const res = await api.get(`/duty/admin/week/${id}/summary`)
       setSummary(res.data)
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Không tải được tổng kết tuần"))
     } finally {
       setLoading(false)
     }
@@ -57,55 +68,82 @@ export default function AdminWeeklySummary() {
 
   async function exportExcel() {
     if (!weekId) return
-    const res = await api.get(`/duty/admin/week/${weekId}/export`, {
-      responseType: "blob",
-    })
-    const blob = new Blob([res.data], {
-      type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement("a")
-    a.href = url
-    a.download = `ket_qua_thi_dua_tuan_${summary?.week?.week_number || weekId}.xlsx`
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    URL.revokeObjectURL(url)
+    try {
+      const res = await api.get(`/duty/admin/week/${weekId}/export`, {
+        responseType: "blob",
+      })
+      const blob = new Blob([res.data], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = `ket_qua_thi_dua_tuan_${summary?.week?.week_number || weekId}.xlsx`
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Không tải được file Excel"))
+    }
   }
 
   async function openDetail(className: string) {
     if (!weekId) return
     setDetailClass(className)
     setDetail(null)
-    const res = await api.get(
-      `/duty/admin/week/${weekId}/class/${encodeURIComponent(className)}/breakdown`,
-    )
-    setDetail(res.data)
+    try {
+      const res = await api.get(
+        `/duty/admin/week/${weekId}/class/${encodeURIComponent(className)}/breakdown`,
+      )
+      setDetail(res.data)
+    } catch (err) {
+      setDetailClass(null)
+      toast.error(getApiErrorMessage(err, "Không tải được chi tiết lớp"))
+    }
+  }
+
+  async function applyWeeklyBonus() {
+    if (!weekId || !detailClass) return
+    try {
+      await api.post(
+        `/bonus/admin/week/${weekId}/class/${encodeURIComponent(detailClass)}/apply-weekly-bonus`,
+      )
+      toast.success("Đã cộng thưởng tuần theo cấu hình")
+      await Promise.all([openDetail(detailClass), load(weekId)])
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Không thể cộng thưởng tuần"))
+    }
   }
 
   async function closeWeek() {
     if (!weekId) return
-    const stats = await api.get(`/duty/admin/week/${weekId}/stats`)
-    const drafts = Number(stats.data.draft_count || 0)
-    const msg =
-      drafts > 0
-        ? `Tuần này còn ${drafts} phiếu chưa ký. Phiếu nháp sẽ không được tính. Vẫn tổng kết và khóa tuần?`
-        : "Tổng kết tuần này và khóa chỉnh sửa?"
-    if (!confirm(msg)) return
     try {
+      const stats = await api.get(`/duty/admin/week/${weekId}/stats`)
+      const drafts = Number(stats.data.draft_count || 0)
+      const msg =
+        drafts > 0
+          ? `Tuần này còn ${drafts} phiếu chưa ký. Phiếu nháp sẽ không được tính. Vẫn tổng kết và khóa tuần?`
+          : "Tổng kết tuần này và khóa chỉnh sửa?"
+      if (!confirm(msg)) return
       await api.post(`/duty/admin/week/${weekId}/close`)
+      toast.success("Đã tổng kết tuần")
       await load(weekId)
-    } catch (err: any) {
-      const msg = err?.response?.data?.error || "Không thể tổng kết tuần"
-      alert(msg)
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Không thể tổng kết tuần"))
     }
   }
 
   async function reopenWeek() {
     if (!weekId) return
     if (!confirm("Mở khóa tuần này (cho phép chỉnh sửa lại)?")) return
-    await api.post(`/duty/admin/week/${weekId}/reopen`)
-    await load(weekId)
+    try {
+      await api.post(`/duty/admin/week/${weekId}/reopen`)
+      toast.success("Đã mở khóa tuần")
+      await load(weekId)
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, "Không thể mở khóa tuần"))
+    }
   }
 
   function formatDateISO(dateStr: string) {
@@ -161,19 +199,19 @@ export default function AdminWeeklySummary() {
   }, [summary])
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div className="min-h-screen flex flex-col bg-[radial-gradient(circle_at_top,#edf5ff_0%,#f8fbff_34%,#f3f6fb_100%)]">
       <Navbar />
 
       <div className="flex-1 max-w-4xl mx-auto w-full px-4 pt-6 pb-10 space-y-5">
         <div className="text-sm text-gray-500 flex items-center gap-2">
           <Link to="/admin/dashboard" className="hover:text-[#2e77df]">
-            Dashboard
+            Bảng điều khiển
           </Link>
           <span>/</span>
           <span className="font-medium text-gray-700">Tổng kết tuần</span>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
           <div className="flex flex-col sm:flex-row sm:items-end gap-3">
             <div className="min-w-0">
               <div className="text-xl font-semibold text-gray-900">Bảng xếp hạng</div>
@@ -226,12 +264,12 @@ export default function AdminWeeklySummary() {
         </div>
 
         {loading ? (
-          <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+          <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
             <div className="text-sm text-gray-600">Đang tải dữ liệu...</div>
           </div>
         ) : summary ? (
           <div className="space-y-4">
-            <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+            <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
               <div className="text-sm text-gray-600">
                 {summary.closed_at ? `Đã tổng kết: ${summary.closed_at}` : "Chưa tổng kết"}
               </div>
@@ -240,7 +278,7 @@ export default function AdminWeeklySummary() {
             {(["10", "11", "12"] as const).map((g) => (
               <div
                 key={g}
-                className="rounded-3xl bg-white p-0 shadow-sm ring-1 ring-blue-50 overflow-hidden"
+                className="edp-glass-panel rounded-[32px] p-0 overflow-hidden"
               >
                 <div className="px-5 py-4 flex items-center">
                   <div className="text-sm font-semibold text-gray-900">Khối {g}</div>
@@ -342,12 +380,58 @@ export default function AdminWeeklySummary() {
                   </div>
 
                   <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
+                    <div className="text-sm font-semibold text-gray-900">Thưởng sổ đầu bài tuần</div>
+                    <div className="mt-3 grid grid-cols-2 gap-3">
+                      <div className="rounded-2xl bg-slate-50 p-3">
+                        <div className="text-[11px] text-gray-500">Min tiết</div>
+                        <div className="mt-0.5 text-lg font-semibold text-[#2e77df]">
+                          {detail.breakdown?.gradebook_min_score == null
+                            ? "-"
+                            : Number(detail.breakdown.gradebook_min_score)}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-gray-500">
+                          Ngưỡng: {Number(detail.breakdown?.weekly_bonus_threshold || 10)}
+                        </div>
+                      </div>
+                      <div className="rounded-2xl bg-slate-50 p-3">
+                        <div className="text-[11px] text-gray-500">Thưởng tuần</div>
+                        <div className="mt-0.5 text-lg font-semibold text-emerald-700">
+                          {Number(detail.breakdown?.weekly_bonus_points || 0)} / {Number(detail.breakdown?.weekly_bonus_cap || 30)}
+                        </div>
+                        <div className="mt-0.5 text-[11px] text-gray-500">
+                          {Number(detail.breakdown?.weekly_bonus_points || 0) > 0
+                            ? "Đã cộng"
+                            : "Chưa cộng"}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      onClick={() => void applyWeeklyBonus()}
+                      disabled={
+                        !!summary?.closed_at ||
+                        Number(detail.breakdown?.weekly_bonus_points || 0) > 0 ||
+                        detail.breakdown?.gradebook_min_score == null ||
+                        Number(detail.breakdown.gradebook_min_score) <
+                          Number(detail.breakdown?.weekly_bonus_threshold || 10)
+                      }
+                      className="mt-3 w-full rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {Number(detail.breakdown?.weekly_bonus_points || 0) > 0
+                        ? "Đã cộng thưởng tuần"
+                        : "Cộng thưởng tuần theo cấu hình"}
+                    </button>
+                    {summary?.closed_at ? (
+                      <div className="mt-2 text-[11px] text-gray-500">Tuần đã khóa, không thể chỉnh thưởng.</div>
+                    ) : null}
+                  </div>
+
+                  <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
                     <div className="text-sm font-semibold text-gray-900">Chi tiết theo ngày</div>
                     <div className="mt-2 space-y-3">
                       {(detail.days || []).map((d: any) => {
                         const minus = (d.violations || []).reduce(
                           (s: number, v: any) =>
-                            s + Number(v.score_delta || 0) * Number(v.quantity || 0),
+                            s + effectiveViolationScore(v),
                           0,
                         )
                         return (

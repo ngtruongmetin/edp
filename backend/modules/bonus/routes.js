@@ -9,8 +9,196 @@ const requireRole = require("../../middleware/requireRole")
 
 const time = require("../../utils/time")
 const { mapDatabaseError, get, all, run, withTransaction } = require("../../utils/dbp")
+const SystemSettingService = require("../system-settings/service")
 
 const router = express.Router()
+const WEEKLY_GRADEBOOK_BONUS_REASON = "weekly_bonus:gradebook"
+
+function isAutomaticWeeklyBonusReason(reason) {
+  const value = String(reason || "")
+  return value === WEEKLY_GRADEBOOK_BONUS_REASON || value.startsWith("Thuong tu so dau bai:")
+}
+
+function getWeeklyBonusConfig(cb) {
+  db.all(
+    `SELECT setting_key, setting_value FROM system_settings WHERE setting_key IN ('weekly_bonus_enabled', 'weekly_bonus_score_threshold', 'weekly_bonus_require_all_entries', 'weekly_bonus_points')`,
+    [],
+    (err, rows) => {
+      if (err) return cb(err)
+      const values = new Map((rows || []).map((row) => [row.setting_key, row.setting_value]))
+      const numberOr = (key, fallback) => {
+        const value = Number(values.get(key))
+        return Number.isFinite(value) && value >= 0 ? value : fallback
+      }
+      cb(null, {
+        enabled: String(values.get("weekly_bonus_enabled") ?? "1") !== "0",
+        threshold: numberOr("weekly_bonus_score_threshold", 10),
+        requireAllEntries: String(values.get("weekly_bonus_require_all_entries") ?? "1") !== "0",
+        points: numberOr("weekly_bonus_points", 30),
+      })
+    },
+  )
+}
+
+function getWeeklyBonusEligibility(weekId, className, cb) {
+  getWeeklyBonusConfig((configErr, config) => {
+    if (configErr) return cb(configErr)
+    db.get(
+      `
+        SELECT
+          COUNT(*) AS day_count,
+          SUM(CASE WHEN min_score IS NOT NULL THEN 1 ELSE 0 END) AS scored_day_count,
+          SUM(CASE WHEN min_score >= ? THEN 1 ELSE 0 END) AS ok_count,
+          MIN(min_score) AS min_score
+        FROM daily_bonus
+        WHERE week_id=? AND class_name=?
+      `,
+      [config.threshold, weekId, className],
+      (err, row) => {
+        if (err) return cb(err)
+        const dayCount = Number(row?.day_count || 0)
+        const scoredDayCount = Number(row?.scored_day_count || 0)
+        const okCount = Number(row?.ok_count || 0)
+        const complete = dayCount > 0 && scoredDayCount === dayCount
+        const scoreCondition = config.requireAllEntries ? okCount === dayCount : okCount > 0
+        cb(null, {
+          config,
+          dayCount,
+          scoredDayCount,
+          okCount,
+          minScore: row?.min_score == null ? null : Number(row.min_score),
+          complete,
+          eligible: config.enabled && dayCount > 0 && scoreCondition,
+        })
+      },
+    )
+  })
+}
+
+function getWeeklyBonusEligibilityAsync(weekId, className) {
+  return new Promise((resolve, reject) => {
+    getWeeklyBonusEligibility(weekId, className, (err, result) =>
+      err ? reject(err) : resolve(result),
+    )
+  })
+}
+
+async function reconcileWeeklyBonus(weekId, className) {
+  const normalizedClassName = String(className || "").trim().toUpperCase()
+  const eligibility = await getWeeklyBonusEligibilityAsync(weekId, normalizedClassName)
+  const existingBonus = await get(
+    `SELECT points, reason FROM weekly_bonus WHERE week_id=? AND class_name=? LIMIT 1`,
+    [weekId, normalizedClassName],
+  )
+  const existingIsAutomatic = isAutomaticWeeklyBonusReason(existingBonus?.reason)
+
+  if (eligibility.eligible) {
+    if (existingBonus && !existingIsAutomatic) {
+      return { class_name: normalizedClassName, status: "skipped_manual", ...eligibility }
+    }
+
+    const now = time.now()
+    await run(
+      `
+        INSERT INTO weekly_bonus (week_id,class_name,points,reason,created_at,updated_at)
+        VALUES(?,?,?,?,?,?)
+        ON CONFLICT(week_id,class_name)
+        DO UPDATE SET
+          points=excluded.points,
+          reason=excluded.reason,
+          updated_at=excluded.updated_at
+      `,
+      [
+        weekId,
+        normalizedClassName,
+        eligibility.config.points,
+        WEEKLY_GRADEBOOK_BONUS_REASON,
+        now,
+        now,
+      ],
+    )
+    return {
+      class_name: normalizedClassName,
+      status: existingBonus ? "already_applied" : "applied",
+      ...eligibility,
+    }
+  }
+
+  if (existingBonus && existingIsAutomatic) {
+    await run(`DELETE FROM weekly_bonus WHERE week_id=? AND class_name=?`, [
+      weekId,
+      normalizedClassName,
+    ])
+    return { class_name: normalizedClassName, status: "removed", ...eligibility }
+  }
+
+  return {
+    class_name: normalizedClassName,
+    status: existingBonus ? "skipped_manual" : "ineligible",
+    ...eligibility,
+  }
+}
+
+function summarizeWeeklyBonusReconciliation(results) {
+  const summary = {
+    checked: results.length,
+    eligible: 0,
+    applied: 0,
+    already_applied: 0,
+    removed: 0,
+    skipped_manual: 0,
+    ineligible: 0,
+  }
+  for (const result of results) {
+    if (result.eligible) summary.eligible += 1
+    if (Object.prototype.hasOwnProperty.call(summary, result.status)) {
+      summary[result.status] += 1
+    }
+  }
+  return { ...summary, classes: results }
+}
+
+async function reconcileWeeklyBonuses(weekId, classNames) {
+  const uniqueClassNames = Array.from(
+    new Set((classNames || []).map((name) => String(name || "").trim().toUpperCase()).filter(Boolean)),
+  ).sort()
+  const results = []
+  for (const className of uniqueClassNames) {
+    results.push(await reconcileWeeklyBonus(weekId, className))
+  }
+  return summarizeWeeklyBonusReconciliation(results)
+}
+
+async function clearGradebookData(weekId, grade = null) {
+  return withTransaction(async () => {
+    const scoped = grade != null
+    const daily = scoped
+      ? await run(
+          `DELETE FROM daily_bonus
+           WHERE week_id=?
+             AND class_name IN (SELECT name FROM classes WHERE grade=?)`,
+          [weekId, grade],
+        )
+      : await run(`DELETE FROM daily_bonus WHERE week_id=?`, [weekId])
+    const weekly = scoped
+      ? await run(
+          `DELETE FROM weekly_bonus
+           WHERE week_id=?
+             AND class_name IN (SELECT name FROM classes WHERE grade=?)`,
+          [weekId, grade],
+        )
+      : await run(`DELETE FROM weekly_bonus WHERE week_id=?`, [weekId])
+    const uploads = scoped
+      ? await run(`DELETE FROM bonus_uploads WHERE week_id=? AND grade=?`, [weekId, grade])
+      : await run(`DELETE FROM bonus_uploads WHERE week_id=?`, [weekId])
+
+    return {
+      daily_bonus: Number(daily?.changes || 0),
+      weekly_bonus: Number(weekly?.changes || 0),
+      upload_markers: Number(uploads?.changes || 0),
+    }
+  })
+}
 
 function isWeekClosed(weekId, cb) {
   db.get(
@@ -18,7 +206,7 @@ function isWeekClosed(weekId, cb) {
     [weekId],
     (err, row) => {
       if (err) return cb(err)
-      cb(null, !!row, row?.closed_at || null)
+      cb(null, !!row?.closed_at, row?.closed_at || null)
     },
   )
 }
@@ -48,25 +236,17 @@ function normalizeSession(text) {
   return null
 }
 
-function isIgnoredSubject(text) {
-  const s = String(text || "").trim().toLowerCase()
-  if (!s) return false
-  return (
-    s === "giáo dục thể chất" ||
-    s === "giao duc the chat" ||
-    s === "thể dục" ||
-    s === "the duc" ||
-    s === "gdtc"
-  )
+function isPhysicalEducationSubject(text) {
+  const subject = String(text || "")
+    .normalize("NFC")
+    .replace(/\s+/gu, " ")
+    .trim()
+  return subject.startsWith("Giáo dục thể chất")
 }
 
 function gradeFromClassName(name) {
   const g = parseInt(String(name || "").slice(0, 2), 10)
   return Number.isFinite(g) ? g : null
-}
-
-function isAutoChaoCoByRule(className, dayNum, session, periodNo) {
-  return false
 }
 
 function dayNumberFromISO(dateStr) {
@@ -110,6 +290,13 @@ function cell(sheet, addr) {
   return c ? c.v : null
 }
 
+async function sendExcelTemplate(res, workbook, fileName) {
+  const buffer = await workbook.xlsx.writeBuffer()
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+  res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`)
+  res.send(Buffer.from(buffer))
+}
+
 function parseSoDauBaiBuffer(buf) {
   const workbook = xlsx.read(buf, { type: "buffer" })
   const sheet = workbook.Sheets[workbook.SheetNames[0]]
@@ -137,15 +324,14 @@ function parseSoDauBaiBuffer(buf) {
         cell(sheet, `F${rowIndex}`) ??
         cell(sheet, `G${rowIndex}`) ??
         ""
-      if (isIgnoredSubject(subjectRaw)) {
-        continue
-      }
-
+      const subject = String(subjectRaw || "").trim()
+      // A numeric period/score alone is not a diary lesson. Subject/content is authoritative.
+      if (!subject) continue
       const v = cell(sheet, `U${rowIndex}`)
       const n = toNumber(v)
       if (periodNum != null) {
         periods.push({
-          subject: String(subjectRaw || "").trim() || "Tiết",
+          subject,
           score: n,
           period: periodNum,
           session,
@@ -289,6 +475,71 @@ router.post(
   },
 )
 
+router.get(
+  "/admin/timetable/template",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    try {
+      const workbook = new ExcelJS.Workbook()
+      const sheet = workbook.addWorksheet("Timetable")
+      sheet.getCell("A1").value = "Template thoi khoa bieu"
+      sheet.getCell("I5").value = "01/09/2026"
+      sheet.getRow(9).values = ["Lop", "Buoi", "Tiet", "Thu 2", "Thu 3", "Thu 4", "Thu 5", "Thu 6", "Thu 7"]
+      sheet.getRow(10).values = ["10A1", "Sang", 1, "Toan", "Van", "Anh", "Ly", "Hoa", "Sinh"]
+      sheet.getRow(11).values = ["10A1", "Sang", 2, "Van", "Toan", "Ly", "Hoa", "Sinh", "Anh"]
+      sheet.getRow(12).values = ["10A1", "Chieu", 1, "Tin", "Su", "Dia", "GDCD", "Cong nghe", "Sinh hoat"]
+      sheet.columns = [
+        { width: 14 },
+        { width: 14 },
+        { width: 10 },
+        { width: 18 },
+        { width: 18 },
+        { width: 18 },
+        { width: 18 },
+        { width: 18 },
+        { width: 18 },
+      ]
+      await sendExcelTemplate(res, workbook, "template_timetable.xlsx")
+    } catch (err) {
+      res.status(500).json({ error: err?.message || "Cannot create template" })
+    }
+  },
+)
+
+router.get(
+  "/admin/so-dau-bai/template",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    try {
+      const workbook = new ExcelJS.Workbook()
+      const sheet = workbook.addWorksheet("So dau bai")
+      sheet.getCell("A1").value = "Template so dau bai dien tu"
+      sheet.getCell("K20").value = "Lop: 10A1"
+      sheet.getCell("A25").value = "02/09/2026"
+      sheet.getCell("C25").value = "Sang"
+      sheet.getCell("D25").value = 1
+      sheet.getCell("E25").value = "Toan"
+      sheet.getCell("U25").value = 9.5
+      sheet.getCell("C26").value = "Sang"
+      sheet.getCell("D26").value = 2
+      sheet.getCell("E26").value = "Van"
+      sheet.getCell("U26").value = 10
+      sheet.getCell("C27").value = "Chieu"
+      sheet.getCell("D27").value = 1
+      sheet.getCell("E27").value = "Anh"
+      sheet.getCell("U27").value = 9
+      sheet.getColumn("A").width = 16
+      sheet.getColumn("K").width = 16
+      sheet.getColumn("U").width = 12
+      await sendExcelTemplate(res, workbook, "template_so_dau_bai.xlsx")
+    } catch (err) {
+      res.status(500).json({ error: err?.message || "Cannot create template" })
+    }
+  },
+)
+
 /*
 ADMIN: upload timetable excel (whole school)
 body: { file_data: base64, file_name? }
@@ -381,6 +632,35 @@ router.get(
   },
 )
 
+router.delete(
+  "/admin/timetable/:id",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    const timetableId = Number(req.params.id)
+    if (!timetableId) return res.status(400).json({ error: "Invalid timetable" })
+
+    try {
+      const timetable = await get(
+        `SELECT id, effective_date, file_name FROM timetables WHERE id=? LIMIT 1`,
+        [timetableId],
+      )
+      if (!timetable) return res.status(404).json({ error: "Timetable not found" })
+
+      const deleted = await withTransaction(async () => {
+        const entries = await run(`DELETE FROM timetable_entries WHERE timetable_id=?`, [timetableId])
+        await run(`DELETE FROM timetables WHERE id=?`, [timetableId])
+        return Number(entries?.changes || 0)
+      })
+
+      res.json({ success: true, timetable, deleted_entries: deleted })
+    } catch (err) {
+      console.error(err)
+      res.status(err?.status || 500).json({ error: err?.message || "Cannot delete timetable" })
+    }
+  },
+)
+
 /*
 ADMIN: timetable lookup by class
 query: class_name
@@ -453,6 +733,10 @@ router.post(
         [weekId],
       )
       if (!week) return res.status(404).json({ error: "Week not found" })
+      const diaryScheduleBindingEnabled = SystemSettingService.isEnabled(
+        await SystemSettingService.get("diary_schedule_binding_enabled", "1"),
+        true,
+      )
 
       const [closed] = await new Promise((resolve, reject) => {
         isWeekClosed(weekId, (err, isClosed) => {
@@ -462,9 +746,9 @@ router.post(
       })
       if (closed) return res.status(403).json({ error: "Week closed" })
 
-      const timetableHeaders = await all(
-        `SELECT id, effective_date FROM timetables ORDER BY effective_date ASC, id ASC`,
-      )
+      const timetableHeaders = diaryScheduleBindingEnabled
+        ? await all(`SELECT id, effective_date FROM timetables ORDER BY effective_date ASC, id ASC`)
+        : []
       const timetableCache = new Map()
 
       async function getTimetableMap(dateIso) {
@@ -530,7 +814,8 @@ router.post(
     let skippedFiles = 0
     const appliedClasses = new Set()
     const errors = []
-        const missingLogs = []
+    const missingLogs = []
+    let weeklyBonusReconciliation = summarizeWeeklyBonusReconciliation([])
 
       await withTransaction(async () => {
         for (const f of xlsxFiles) {
@@ -560,14 +845,16 @@ router.post(
         }
 
         appliedClasses.add(className)
-        for (const day of parsed.days || []) {
+        let physicalEducationCount = 0
+        const parsedDays = [...(parsed.days || [])].sort((a, b) => a.date.localeCompare(b.date))
+        for (const day of parsedDays) {
           if (!(week.start_date <= day.date && day.date <= week.end_date)) {
             continue
           }
           const dayNum = dayNumberFromISO(day.date)
           if (!dayNum) continue
 
-          const timetable = await getTimetableMap(day.date)
+          const timetable = diaryScheduleBindingEnabled ? await getTimetableMap(day.date) : null
           const classMap = timetable?.get(String(className).toUpperCase()) || null
 
         const periodRows = Array.isArray(day.periods) ? day.periods : []
@@ -576,72 +863,123 @@ router.post(
           const session = normalizeSession(p.session) || null
           const periodNo = Number(p.period)
           if (!session || !Number.isFinite(periodNo)) continue
-          if (isIgnoredSubject(p.subject)) continue
+          const subject = String(p.subject || "").trim()
+          if (!subject) continue
           if (!sdbMap.has(session)) sdbMap.set(session, new Map())
           const sessionMap = sdbMap.get(session)
           if (!sessionMap.has(periodNo)) {
             sessionMap.set(periodNo, {
-              subject: String(p.subject || "").trim(),
+              subject,
               score: toNumber(p.score),
             })
           }
         }
 
         const usable = []
-        if (classMap) {
-          const dayMap = classMap.get(dayNum)
-          if (dayMap) {
-            for (const [session, periodMap] of dayMap.entries()) {
-              for (const [periodNo, subjectTk] of periodMap.entries()) {
-                if (isAutoChaoCoByRule(className, dayNum, session, periodNo)) {
-                  continue
-                }
-                if (isIgnoredSubject(subjectTk)) continue
+        const countedPeriodKeys = new Set()
+        if (diaryScheduleBindingEnabled) {
+          if (classMap) {
+            const dayMap = classMap.get(dayNum)
+            if (dayMap) {
+              for (const [session, periodMap] of dayMap.entries()) {
+                for (const [periodNo, subjectTk] of periodMap.entries()) {
+                  const periodKey = `${session}\u0000${periodNo}`
+                  const sdb = sdbMap.get(session)?.get(periodNo)
+                  if (sdb && isPhysicalEducationSubject(sdb.subject)) {
+                    if (physicalEducationCount >= 2) continue
+                    physicalEducationCount += 1
+                  }
+                  if (sdb && sdb.score != null) {
+                    let score = sdb.score
+                    if (score > 10) {
+                      const ddmmyy = formatDateVN(day.date)
+                      const dayName = dayNameFromNumber(dayNum)
+                      const sessLabel = session.toLowerCase() === "sáng" ? "Sáng" : "Chiều"
+                      missingLogs.push({
+                        grade: gradeFromClassName(className),
+                        class_name: className,
+                        day_name: dayName,
+                        date: ddmmyy,
+                        period: periodNo,
+                        subject: subjectTk,
+                        session: sessLabel,
+                        status: `Nhập sổ đầu bài không hợp lệ (${score} điểm)`,
+                      })
+                      score = 10
+                    }
+                    usable.push({
+                      subject: sdb.subject || subjectTk,
+                      score,
+                    })
+                    countedPeriodKeys.add(periodKey)
+                    continue
+                  }
 
-                const sdb = sdbMap.get(session)?.get(periodNo)
-                if (sdb && sdb.score != null) {
-                  let score = sdb.score
-                  if (score > 10) {
-                    const ddmmyy = formatDateVN(day.date)
-                    const dayName = dayNameFromNumber(dayNum)
+                  const ddmmyy = formatDateVN(day.date)
+                  const dayName = dayNameFromNumber(dayNum)
                   const sessLabel = session.toLowerCase() === "sáng" ? "Sáng" : "Chiều"
                   missingLogs.push({
-                      grade: gradeFromClassName(className),
-                      class_name: className,
-                      day_name: dayName,
-                      date: ddmmyy,
-                      period: periodNo,
-                      subject: subjectTk,
-                      session: sessLabel,
-                      status: `Nhập sổ đầu bài không hợp lệ (${score} điểm)`,
-                    })
-                    score = 10
-                  }
-                  usable.push({
-                    subject: sdb.subject || subjectTk,
-                    score,
+                    grade: gradeFromClassName(className),
+                    class_name: className,
+                    day_name: dayName,
+                    date: ddmmyy,
+                    period: periodNo,
+                    subject: subjectTk,
+                    session: sessLabel,
+                    status: "Chưa nhập sổ đầu bài",
                   })
-                  continue
+                  usable.push({
+                    subject: subjectTk,
+                    score: 10,
+                  })
+                  countedPeriodKeys.add(periodKey)
                 }
+              }
+            }
+          }
 
-                const ddmmyy = formatDateVN(day.date)
-                const dayName = dayNameFromNumber(dayNum)
-                const sessLabel = session.toLowerCase() === "sáng" ? "Sáng" : "Chiều"
+          for (const [session, periodMap] of sdbMap.entries()) {
+            for (const [periodNo, sdb] of periodMap.entries()) {
+              const periodKey = `${session}\u0000${periodNo}`
+              if (countedPeriodKeys.has(periodKey) || !isPhysicalEducationSubject(sdb.subject)) {
+                continue
+              }
+              if (physicalEducationCount >= 2) continue
+              physicalEducationCount += 1
+
+              let score = sdb.score ?? 10
+              const ddmmyy = formatDateVN(day.date)
+              const dayName = dayNameFromNumber(dayNum)
+              const sessLabel = session.toLowerCase() === "sáng" ? "Sáng" : "Chiều"
+              if (sdb.score == null) {
                 missingLogs.push({
                   grade: gradeFromClassName(className),
                   class_name: className,
                   day_name: dayName,
                   date: ddmmyy,
                   period: periodNo,
-                  subject: subjectTk,
+                  subject: sdb.subject || "Tiết",
                   session: sessLabel,
                   status: "Chưa nhập sổ đầu bài",
                 })
-                usable.push({
-                  subject: subjectTk,
-                  score: 10,
+              } else if (score > 10) {
+                missingLogs.push({
+                  grade: gradeFromClassName(className),
+                  class_name: className,
+                  day_name: dayName,
+                  date: ddmmyy,
+                  period: periodNo,
+                  subject: sdb.subject || "Tiết",
+                  session: sessLabel,
+                  status: `Nhập sổ đầu bài không hợp lệ (${score} điểm)`,
                 })
+                score = 10
               }
+              usable.push({
+                subject: sdb.subject || "Tiết",
+                score,
+              })
+              countedPeriodKeys.add(periodKey)
             }
           }
         } else {
@@ -736,43 +1074,10 @@ router.post(
         }
       }
 
-      for (const className of Array.from(appliedClasses)) {
-        const row = await get(
-          `
-            SELECT
-              COUNT(*) as bonus_count,
-              SUM(CASE WHEN min_score >= 9 THEN 1 ELSE 0 END) as ok_count
-            FROM daily_bonus
-            WHERE week_id=?
-              AND class_name=?
-          `,
-          [weekId, className],
-        )
-        const bonusCount = Number(row?.bonus_count || 0)
-        const okCount = Number(row?.ok_count || 0)
-        const eligible = bonusCount > 0 && okCount === bonusCount
-
-        const now = time.now()
-        if (eligible) {
-          await run(
-            `
-              INSERT INTO weekly_bonus (week_id,class_name,points,reason,created_at,updated_at)
-              VALUES(?,?,?,?,?,?)
-              ON CONFLICT(week_id,class_name)
-              DO UPDATE SET
-                points=excluded.points,
-                reason=excluded.reason,
-                updated_at=excluded.updated_at
-            `,
-            [weekId, className, 30, "Thuong tu so dau bai: tat ca tiet >= 9", now, now],
-          )
-        } else {
-          await run(
-            `DELETE FROM weekly_bonus WHERE week_id=? AND class_name=? AND points=30`,
-            [weekId, className],
-          )
-        }
-      }
+      weeklyBonusReconciliation = await reconcileWeeklyBonuses(
+        weekId,
+        Array.from(appliedClasses),
+      )
 
       await run(
         `
@@ -790,6 +1095,7 @@ router.post(
         skipped_files: skippedFiles,
         applied_days: appliedDays,
         classes: Array.from(appliedClasses),
+        weekly_bonus_reconciliation: weeklyBonusReconciliation,
         missing_logs: missingLogs,
         errors,
       })
@@ -987,6 +1293,113 @@ router.get(
     res.json({ week_id: weekId, grades: rows || [] })
   },
 )
+
+router.post(
+  "/admin/week/:weekId/reconcile-weekly-bonuses",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    const weekId = Number(req.params.weekId)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    try {
+      const week = await get(`SELECT id FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId])
+      if (!week) return res.status(404).json({ error: "Week not found" })
+
+      const closed = await new Promise((resolve, reject) => {
+        isWeekClosed(weekId, (err, value) => (err ? reject(err) : resolve(value)))
+      })
+      if (closed) return res.status(403).json({ error: "Week closed" })
+
+      const candidates = await all(
+        `
+          SELECT class_name
+          FROM daily_bonus
+          WHERE week_id=?
+          UNION
+          SELECT class_name
+          FROM weekly_bonus
+          WHERE week_id=?
+            AND (reason=? OR reason LIKE 'Thuong tu so dau bai:%')
+        `,
+        [weekId, weekId, WEEKLY_GRADEBOOK_BONUS_REASON],
+      )
+      const reconciliation = await withTransaction(() =>
+        reconcileWeeklyBonuses(
+          weekId,
+          (candidates || []).map((row) => row.class_name),
+        ),
+      )
+
+      res.json({ success: true, week_id: weekId, reconciliation })
+    } catch (err) {
+      console.error(err)
+      res.status(err?.status || 500).json({ error: err?.message || "Cannot reconcile weekly bonuses" })
+    }
+  },
+)
+
+/*
+ADMIN: clear all electronic gradebook data for a week
+Removes daily gradebook scores, weekly gradebook bonuses, and upload markers.
+Duty sessions, violations, signatures, and timetables are preserved.
+*/
+router.delete(
+  "/admin/week/:weekId",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    const weekId = Number(req.params.weekId)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    try {
+      const week = await get(`SELECT id FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId])
+      if (!week) return res.status(404).json({ error: "Week not found" })
+
+      const closed = await new Promise((resolve, reject) => {
+        isWeekClosed(weekId, (err, value) => (err ? reject(err) : resolve(value)))
+      })
+      if (closed) return res.status(403).json({ error: "Week closed" })
+
+      const deleted = await clearGradebookData(weekId)
+
+      res.json({ success: true, week_id: weekId, deleted })
+    } catch (err) {
+      console.error(err)
+      res.status(err?.status || 500).json({ error: err?.message || "Cannot clear gradebook" })
+    }
+  },
+)
+
+router.delete(
+  "/admin/week/:weekId/grade/:grade",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    const weekId = Number(req.params.weekId)
+    const grade = String(req.params.grade || "").trim()
+    if (!weekId || !["10", "11", "12"].includes(grade)) {
+      return res.status(400).json({ error: "Invalid week or grade" })
+    }
+
+    try {
+      const week = await get(`SELECT id FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId])
+      if (!week) return res.status(404).json({ error: "Week not found" })
+
+      const closed = await new Promise((resolve, reject) => {
+        isWeekClosed(weekId, (err, value) => (err ? reject(err) : resolve(value)))
+      })
+      if (closed) return res.status(403).json({ error: "Week closed" })
+
+      const deleted = await clearGradebookData(weekId, grade)
+      res.json({ success: true, week_id: weekId, grade, deleted })
+    } catch (err) {
+      console.error(err)
+      res.status(err?.status || 500).json({ error: err?.message || "Cannot clear gradebook" })
+    }
+  },
+)
+
 /*
 ADMIN: apply a day bonus to a class in a week (only within week range)
 body: { week_id, class_name, date, points, min_score?, all_above_9?, source, session_id? }
@@ -1034,74 +1447,26 @@ router.post(
         if (err) return res.status(500).json({ error: err.message })
         if (!week) return res.status(404).json({ error: "Week not found" })
 
+        isWeekClosed(weekId, (lockErr, closed) => {
+          if (lockErr) return res.status(500).json({ error: lockErr.message })
+          if (closed) return res.status(403).json({ error: "Week closed" })
+
         if (!(week.start_date <= date && date <= week.end_date)) {
           return res.status(400).json({ error: "Date out of week" })
         }
 
         const now = time.now()
         const finalizeWeeklyBonus = () => {
-          db.get(
-            `
-              SELECT
-                COUNT(*) as bonus_count,
-                SUM(CASE WHEN min_score >= 9 THEN 1 ELSE 0 END) as ok_count
-              FROM daily_bonus
-              WHERE week_id=?
-                AND class_name=?
-            `,
-            [weekId, className],
-            (err2, row2) => {
-              if (err2) return res.status(500).json({ error: err2.message })
-              const bonusCount = Number(row2?.bonus_count || 0)
-              const okCount = Number(row2?.ok_count || 0)
-              const eligible = bonusCount > 0 && okCount === bonusCount
-
-              db.get(
-                `SELECT points FROM weekly_bonus WHERE week_id=? AND class_name=? LIMIT 1`,
-                [weekId, className],
-                (err3, existingBonus) => {
-                  if (err3) return res.status(500).json({ error: err3.message })
-
-                  if (eligible && !existingBonus) {
-                    db.run(
-                      `
-                        INSERT INTO weekly_bonus
-                        (week_id,class_name,points,reason,created_at,updated_at)
-                        VALUES(?,?,?,?,?,?)
-                      `,
-                      [
-                        weekId,
-                        className,
-                        30,
-                        "Thuong tu so dau bai: tat ca tiet >= 9",
-                        now,
-                        now,
-                      ],
-                      (err4) => {
-                        if (err4) return res.status(500).json({ error: err4.message })
-                        res.json({ success: true, eligible })
-                      },
-                    )
-                    return
-                  }
-
-                  if (!eligible && existingBonus && existingBonus.points === 30) {
-                    db.run(
-                      `DELETE FROM weekly_bonus WHERE week_id=? AND class_name=? AND points=30`,
-                      [weekId, className],
-                      (err4) => {
-                        if (err4) return res.status(500).json({ error: err4.message })
-                        res.json({ success: true, eligible })
-                      },
-                    )
-                    return
-                  }
-
-                  res.json({ success: true, eligible })
-                },
-              )
-            },
-          )
+          reconcileWeeklyBonus(weekId, className)
+            .then((result) =>
+              res.json({
+                success: true,
+                eligible: result.eligible,
+                complete: result.complete,
+                weekly_bonus_status: result.status,
+              }),
+            )
+            .catch((err) => res.status(500).json({ error: err.message }))
         }
 
         if (!hasPeriods) {
@@ -1154,6 +1519,7 @@ router.post(
             finalizeWeeklyBonus()
           },
         )
+        })
       },
     )
   },
@@ -1168,33 +1534,26 @@ router.get(
   "/eligibility",
   requireLogin,
   requireRole(["admin"]),
-  (req, res) => {
+  async (req, res) => {
     const weekId = Number(req.query.week_id)
     const className = String(req.query.class_name || "").trim()
     if (!weekId || !className) return res.status(400).json({ error: "Missing fields" })
 
-    db.get(
-      `
-        SELECT
-          COUNT(*) as day_count,
-          SUM(CASE WHEN all_above_9=1 THEN 1 ELSE 0 END) as ok_count
-        FROM daily_bonus
-        WHERE week_id=?
-          AND class_name=?
-      `,
-      [weekId, className],
-      (err, row) => {
-        if (err) return res.status(500).json({ error: err.message })
-        const dayCount = Number(row?.day_count || 0)
-        const okCount = Number(row?.ok_count || 0)
-        res.json({
-          week_id: weekId,
-          class_name: className,
-          day_count: dayCount,
-          eligible: dayCount > 0 && okCount === dayCount,
-        })
-      },
-    )
+    try {
+      const eligibility = await getWeeklyBonusEligibilityAsync(weekId, className)
+      res.json({
+        week_id: weekId,
+        class_name: className,
+        day_count: eligibility.dayCount,
+        scored_day_count: eligibility.scoredDayCount,
+        ok_count: eligibility.okCount,
+        min_score: eligibility.minScore,
+        threshold: eligibility.config.threshold,
+        eligible: eligibility.eligible,
+      })
+    } catch (err) {
+      res.status(500).json({ error: err.message })
+    }
   },
 )
 
@@ -1423,24 +1782,74 @@ router.post(
       return res.status(400).json({ error: "Missing fields" })
     }
 
-    const now = time.now()
-    db.run(
-      `
-        INSERT INTO weekly_bonus
-        (week_id,class_name,points,reason,created_at,updated_at)
-        VALUES(?,?,?,?,?,?)
-        ON CONFLICT(week_id,class_name)
-        DO UPDATE SET
-          points=excluded.points,
-          reason=excluded.reason,
-          updated_at=excluded.updated_at
-      `,
-      [weekId, className, points, reason, now, now],
-      (err) => {
-        if (err) return res.status(500).json({ error: err.message })
-        res.json({ success: true })
-      },
-    )
+    isWeekClosed(weekId, (lockErr, closed) => {
+      if (lockErr) return res.status(500).json({ error: lockErr.message })
+      if (closed) return res.status(403).json({ error: "Week closed" })
+
+      const now = time.now()
+      db.run(
+        `
+          INSERT INTO weekly_bonus
+          (week_id,class_name,points,reason,created_at,updated_at)
+          VALUES(?,?,?,?,?,?)
+          ON CONFLICT(week_id,class_name)
+          DO UPDATE SET
+            points=excluded.points,
+            reason=excluded.reason,
+            updated_at=excluded.updated_at
+        `,
+        [weekId, className, points, reason, now, now],
+        (err) => {
+          if (err) return res.status(500).json({ error: err.message })
+          res.json({ success: true })
+        },
+      )
+    })
+  },
+)
+
+router.post(
+  "/admin/week/:weekId/class/:className/apply-weekly-bonus",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    const weekId = Number(req.params.weekId)
+    const className = String(req.params.className || "").trim().toUpperCase()
+    if (!weekId || !className) return res.status(400).json({ error: "Invalid week or class" })
+
+    try {
+      const week = await get(`SELECT id FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId])
+      if (!week) return res.status(404).json({ error: "Week not found" })
+
+      const closed = await new Promise((resolve, reject) => {
+        isWeekClosed(weekId, (err, value) => (err ? reject(err) : resolve(value)))
+      })
+      if (closed) return res.status(403).json({ error: "Week closed" })
+
+      const result = await reconcileWeeklyBonus(weekId, className)
+      if (!result.eligible) {
+        return res.status(400).json({
+          error: result.config.enabled
+            ? `Dữ liệu sổ đầu bài chưa đạt điều kiện thưởng tuần`
+            : "Weekly gradebook bonus is disabled",
+          min_score: result.minScore,
+          threshold: result.config.threshold,
+        })
+      }
+
+      res.json({
+        success: true,
+        week_id: weekId,
+        class_name: className,
+        points: result.config.points,
+        min_score: result.minScore,
+        threshold: result.config.threshold,
+        weekly_bonus_status: result.status,
+      })
+    } catch (err) {
+      console.error(err)
+      res.status(err?.status || 500).json({ error: err?.message || "Cannot apply weekly bonus" })
+    }
   },
 )
 
@@ -1536,76 +1945,24 @@ router.post(
               (err) => {
                 if (err) return res.status(500).json({ error: err.message })
 
-                // After updating daily_bonus, recheck weekly_bonus eligibility
-                db.get(
-                  `
-                    SELECT
-                      COUNT(*) as session_count,
-                      SUM(CASE WHEN b.min_score IS NOT NULL THEN 1 ELSE 0 END) as bonus_count,
-                      SUM(CASE WHEN b.min_score >= 9 THEN 1 ELSE 0 END) as ok_count
-                    FROM duty_sessions s
-                    LEFT JOIN daily_bonus b
-                      ON b.week_id = s.week_id
-                     AND b.date = s.date
-                     AND b.class_name = s.duty_class
-                  WHERE s.week_id=?
-                    AND s.duty_class=?
-                  `,
-                  [session.week_id, session.duty_class],
-                  (err, checkRow) => {
-                    if (err) return res.status(500).json({ error: err.message })
-
-                    const sessionCount = Number(checkRow?.session_count || 0)
-                    const bonusCount = Number(checkRow?.bonus_count || 0)
-                    const okCount = Number(checkRow?.ok_count || 0)
-                    const eligible = bonusCount > 0 && okCount === bonusCount
-
-                    // Check if weekly_bonus already exists
-                    db.get(
-                      `SELECT points FROM weekly_bonus WHERE week_id=? AND class_name=?`,
-                      [session.week_id, session.duty_class],
-                      (err, existingBonus) => {
-                        if (err) return res.status(500).json({ error: err.message })
-
-                        if (eligible && !existingBonus) {
-                          // Eligible but no weekly bonus yet -> add it
-                          db.run(
-                            `INSERT INTO weekly_bonus (week_id,class_name,points,reason,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
-                            [session.week_id, session.duty_class, 30, "Thurong tu so dau bai: tat ca tiet >= 9", now, now],
-                            (err) => {
-                              if (err) return res.status(500).json({ error: err.message })
-                              recordLog()
-                            }
-                          )
-                        } else if (!eligible && existingBonus && existingBonus.points === 30) {
-                          // Not eligible but has weekly bonus -> remove it
-                          db.run(
-                            `DELETE FROM weekly_bonus WHERE week_id=? AND class_name=? AND points=30`,
-                            [session.week_id, session.duty_class],
-                            (err) => {
-                              if (err) return res.status(500).json({ error: err.message })
-                              recordLog()
-                            }
-                          )
-                        } else {
-                          // No change needed
-                          recordLog()
-                        }
-
-                        function recordLog() {
-                          db.run(
-                            `INSERT INTO duty_revision_logs (session_id,action,created_at) VALUES(?,?,?)`,
-                            [sessionId, "bonus:apply_daily_bonus", time.now()],
-                            (err) => {
-                              if (err) return res.status(500).json({ error: err.message })
-                              res.json({ success: true, eligible, bonus_adjusted: eligible !== !existingBonus })
-                            }
-                          )
-                        }
-                      }
+                reconcileWeeklyBonus(session.week_id, session.duty_class)
+                  .then((result) => {
+                    db.run(
+                      `INSERT INTO duty_revision_logs (session_id,action,created_at) VALUES(?,?,?)`,
+                      [sessionId, "bonus:apply_daily_bonus", time.now()],
+                      (logErr) => {
+                        if (logErr) return res.status(500).json({ error: logErr.message })
+                        res.json({
+                          success: true,
+                          eligible: result.eligible,
+                          complete: result.complete,
+                          bonus_adjusted: result.status === "applied" || result.status === "removed",
+                          weekly_bonus_status: result.status,
+                        })
+                      },
                     )
-                  }
-                )
+                  })
+                  .catch((bonusErr) => res.status(500).json({ error: bonusErr.message }))
               },
             )
           },

@@ -1,5 +1,7 @@
 const express = require("express")
+const multer = require("multer")
 const db = require("../../db")
+const { pool } = require("../../config/database")
 const bcrypt = require("bcrypt")
 const fs = require("fs")
 const path = require("path")
@@ -9,10 +11,163 @@ const crypto = require("crypto")
 
 const requireLogin = require("../../middleware/requireLogin")
 const requireRole = require("../../middleware/requireRole")
+const SystemSettingService = require("../system-settings/service")
+const {
+  effectiveViolationScoreSql,
+  effectiveViolationQuantitySql,
+  exemptedViolationQuantitySql,
+  getWeekScores,
+} = require("../../utils/absenceEvidenceScoring")
 
 const time = require("../../utils/time")
+const {
+  WEEK_STATUSES,
+  syncWeekStatus,
+  syncAllWeekStatuses,
+} = require("../../utils/weekState")
+const { getLimitedEditCategories } = require("../../utils/limitedEditCategories")
+const {
+  DUTY_EVIDENCE_DIRECTORY,
+  DUTY_EVIDENCE_LIMIT,
+  DUTY_EVIDENCE_MAX_BYTES,
+  DUTY_EVIDENCE_TYPES,
+  DUTY_SIGNATURE_DIRECTORY,
+  sanitizeDutyEvidenceFileName,
+} = require("./dutyFiles")
+const { verifyClassPin } = require("./pinVerification")
 
 const router = express.Router()
+router.use((req, res, next) => {
+  syncAllWeekStatuses((error) => next(error || undefined))
+})
+
+function dutyEvidenceError(status, message) {
+  const error = new Error(message)
+  error.status = status
+  return error
+}
+
+function removeDutyEvidenceFiles(files) {
+  files.forEach((file) => {
+    const filePath = path.join(DUTY_EVIDENCE_DIRECTORY, path.basename(file.filePath || file.filename || ""))
+    fs.rmSync(filePath, { force: true })
+  })
+}
+
+const dutyEvidenceStorage = multer.diskStorage({
+  destination: (req, file, callback) => {
+    fs.mkdir(DUTY_EVIDENCE_DIRECTORY, { recursive: true }, (error) => {
+      callback(error, DUTY_EVIDENCE_DIRECTORY)
+    })
+  },
+  filename: (req, file, callback) => {
+    const extension = DUTY_EVIDENCE_TYPES.get(String(file.mimetype || "").toLowerCase())
+    callback(null, `${Date.now()}-${crypto.randomUUID()}.${extension || "upload"}`)
+  },
+})
+
+const dutyEvidenceUpload = multer({
+  storage: dutyEvidenceStorage,
+  limits: {
+    files: DUTY_EVIDENCE_LIMIT,
+    fileSize: DUTY_EVIDENCE_MAX_BYTES,
+  },
+  fileFilter: (req, file, callback) => {
+    if (!DUTY_EVIDENCE_TYPES.has(String(file.mimetype || "").toLowerCase())) {
+      return callback(dutyEvidenceError(400, "Ảnh minh chứng chỉ hỗ trợ JPG, PNG hoặc WebP."))
+    }
+    callback(null, true)
+  },
+})
+
+function uploadDutyEvidenceImages(req, res, next) {
+  dutyEvidenceUpload.array("files", DUTY_EVIDENCE_LIMIT)(req, res, (error) => {
+    if (!error) {
+      if (!req.files?.length) {
+        return res.status(400).json({ error: "Vui lòng chọn ít nhất một ảnh minh chứng." })
+      }
+      return next()
+    }
+
+    removeDutyEvidenceFiles(Array.isArray(req.files) ? req.files : [])
+    if (error instanceof multer.MulterError) {
+      if (error.code === "LIMIT_FILE_SIZE") {
+        return res.status(400).json({ error: "Mỗi ảnh minh chứng không được vượt quá 1.5 MB." })
+      }
+      if (error.code === "LIMIT_FILE_COUNT" || error.code === "LIMIT_UNEXPECTED_FILE") {
+        return res.status(400).json({ error: `Mỗi lần chỉ được thêm tối đa ${DUTY_EVIDENCE_LIMIT} ảnh minh chứng.` })
+      }
+    }
+
+    return res.status(error.status || 400).json({ error: error.message || "Không thể tải ảnh minh chứng lên." })
+  })
+}
+
+const dutySignatureUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, callback) => {
+      fs.mkdir(DUTY_SIGNATURE_DIRECTORY, { recursive: true }, (error) => {
+        callback(error, DUTY_SIGNATURE_DIRECTORY)
+      })
+    },
+    filename: (req, file, callback) => {
+      const extension = DUTY_EVIDENCE_TYPES.get(String(file.mimetype || "").toLowerCase())
+      callback(null, `duty-${Date.now()}-${crypto.randomUUID()}.${extension || "upload"}`)
+    },
+  }),
+  limits: { files: 1, fileSize: DUTY_EVIDENCE_MAX_BYTES },
+  fileFilter: (req, file, callback) => {
+    if (!DUTY_EVIDENCE_TYPES.has(String(file.mimetype || "").toLowerCase())) {
+      return callback(dutyEvidenceError(400, "Ảnh xác nhận chỉ hỗ trợ JPG, PNG hoặc WebP."))
+    }
+    callback(null, true)
+  },
+})
+
+function uploadDutySignaturePhoto(req, res, next) {
+  dutySignatureUpload.single("photo")(req, res, (error) => {
+    if (error) {
+      if (req.file?.path) fs.rmSync(req.file.path, { force: true })
+      if (error instanceof multer.MulterError && error.code === "LIMIT_FILE_SIZE") {
+        return res.status(400).json({ error: "Ảnh xác nhận không được vượt quá 1.5 MB." })
+      }
+      return res.status(error.status || 400).json({ error: error.message || "Không thể tải ảnh xác nhận lên." })
+    }
+
+    res.once("finish", () => {
+      if (res.statusCode >= 400 && req.file?.path) {
+        fs.rmSync(req.file.path, { force: true })
+      }
+    })
+    next()
+  })
+}
+
+const SIGNATURE_MAX_LENGTH = 120000
+
+function parseSignatureInput(req) {
+  const raw = String(req.body?.signature_svg || "").trim()
+  if (!raw) return null
+  if (raw.length > SIGNATURE_MAX_LENGTH || /<\s*(script|foreignObject|iframe|object|image)\b/i.test(raw) || /\bon[a-z]+\s*=|javascript\s*:/i.test(raw)) {
+    throw dutyEvidenceError(400, "Chữ ký không hợp lệ.")
+  }
+  if (!/<svg\b/i.test(raw) || !/<path\b/i.test(raw) || !/\bd\s*=\s*[\"'][^\"']+/i.test(raw)) {
+    throw dutyEvidenceError(400, "Chữ ký không hợp lệ.")
+  }
+  const width = Number(req.body?.signature_width || 600)
+  const height = Number(req.body?.signature_height || 240)
+  if (!Number.isInteger(width) || !Number.isInteger(height) || width < 1 || height < 1 || width > 2000 || height > 1200) {
+    throw dutyEvidenceError(400, "Kích thước chữ ký không hợp lệ.")
+  }
+  return { svg: raw, width, height }
+}
+
+function signatureMethod({ signature, photo, admin = false }) {
+  if (admin) return "admin_override"
+  if (signature) return "hand_signature"
+  if (photo) return "legacy_photo"
+  return "legacy_unknown"
+}
 
 /*
 PUBLIC: landing stats (no auth)
@@ -115,7 +270,19 @@ function revisionActionLabel(action) {
   return "Chỉnh sửa"
 }
 
-const BASE_WEEK_POINTS = 120
+const DEFAULT_BASE_SCORE = 120
+
+async function loadBaseScore() {
+  const rawValue = await SystemSettingService.get("base_score", String(DEFAULT_BASE_SCORE))
+  const parsedValue = Number(rawValue)
+  return Number.isFinite(parsedValue) ? parsedValue : DEFAULT_BASE_SCORE
+}
+
+function withBaseScore(cb) {
+  loadBaseScore()
+    .then((baseScore) => cb(null, baseScore))
+    .catch((err) => cb(err))
+}
 
 function latestSignatureJoin(alias = "ds") {
   // Join the most recent signature per session (supports re-signing).
@@ -136,14 +303,21 @@ function getWeekForDate(date, cb) {
     `
       SELECT *
       FROM schedule_weeks
-      WHERE start_date <= ?
-        AND end_date >= ?
+      WHERE COALESCE(start_datetime, start_date || ' 00:00:00') <= ?
+        AND COALESCE(end_datetime, end_date || ' 23:59:59') >= ?
       ORDER BY week_number DESC
       LIMIT 1
     `,
-    [date, date],
+    [time.now(), time.now()],
     cb,
   )
+}
+
+function isWeekCurrent(week) {
+  const now = time.now()
+  const start = week?.start_datetime || `${week?.start_date || ""} 00:00:00`
+  const end = week?.end_datetime || `${week?.end_date || ""} 23:59:59`
+  return Boolean(start && end && start <= now && now <= end)
 }
 
 function isSunday(dateStr) {
@@ -154,14 +328,10 @@ function isSunday(dateStr) {
 }
 
 function isWeekClosed(weekId, cb) {
-  db.get(
-    `SELECT week_id, closed_at FROM week_closings WHERE week_id=? LIMIT 1`,
-    [weekId],
-    (err, row) => {
-      if (err) return cb(err)
-      cb(null, !!row, row?.closed_at || null)
-    },
-  )
+  syncWeekStatus(weekId, (err, week) => {
+    if (err) return cb(err)
+    cb(null, week?.status === WEEK_STATUSES.SUMMARIZED, week?.closed_at || null)
+  })
 }
 
 function ensureDailySessionsForDate({ weekId, date }, cb) {
@@ -211,53 +381,7 @@ function ensureDailySessionsForDate({ weekId, date }, cb) {
 }
 
 function computeWeekScores(weekId, cb) {
-  db.all(
-    `
-      WITH class_list AS (
-        SELECT name as class_name
-        FROM classes
-        WHERE is_active = 1
-      ),
-      session_base AS (
-        SELECT
-          s.id,
-          s.duty_class as class_name,
-          COALESCE(SUM(r.score_delta * v.quantity), 0) as violation_score,
-          COALESCE(MAX(b.points), 0) as bonus_points
-        FROM duty_sessions s
-        LEFT JOIN duty_violations v
-          ON v.session_id = s.id
-        LEFT JOIN rules r
-          ON r.id = v.rule_id
-        LEFT JOIN daily_bonus b
-          ON b.week_id = s.week_id
-         AND b.date = s.date
-         AND b.class_name = s.duty_class
-        WHERE s.week_id=?
-          AND s.status='signed'
-        GROUP BY s.id
-      ),
-      class_totals AS (
-        SELECT
-          class_name,
-          SUM(violation_score + bonus_points) as session_score
-        FROM session_base
-        GROUP BY class_name
-      )
-      SELECT
-        cl.class_name,
-        (? + COALESCE(ct.session_score, 0) + COALESCE(wb.points, 0)) as score
-      FROM class_list cl
-      LEFT JOIN class_totals ct
-        ON ct.class_name = cl.class_name
-      LEFT JOIN weekly_bonus wb
-        ON wb.week_id = ?
-       AND wb.class_name = cl.class_name
-      ORDER BY score DESC
-    `,
-    [weekId, BASE_WEEK_POINTS, weekId],
-    cb,
-  )
+  getWeekScores(weekId).then((rows) => cb(null, rows)).catch(cb)
 }
 
 function weekSessionCounts(weekId, cb) {
@@ -283,74 +407,78 @@ function weekSessionCounts(weekId, cb) {
 }
 
 function weekBreakdowns(weekId, cb) {
-  db.all(
-    `
-      WITH class_list AS (
-        SELECT name as class_name, grade
-        FROM classes
-        WHERE is_active = 1
-      ),
-      signed_sessions AS (
-        SELECT id, duty_class, date
-        FROM duty_sessions
-        WHERE week_id=?
-          AND status='signed'
-      ),
-      daily_by_class AS (
+  withBaseScore((baseErr, baseScore) => {
+    if (baseErr) return cb(baseErr)
+
+    db.all(
+      `
+        WITH class_list AS (
+          SELECT name as class_name, grade
+          FROM classes
+          WHERE is_active = 1
+        ),
+        signed_sessions AS (
+          SELECT id, duty_class, date
+          FROM duty_sessions
+          WHERE week_id=?
+            AND status='signed'
+        ),
+        daily_by_class AS (
+          SELECT
+            s.duty_class as class_name,
+            COALESCE(SUM(b.points), 0) as daily_points,
+            MIN(b.min_score) as min_score
+          FROM signed_sessions s
+          LEFT JOIN daily_bonus b
+            ON b.week_id = ?
+           AND b.date = s.date
+           AND b.class_name = s.duty_class
+          GROUP BY s.duty_class
+        ),
+        vio_by_class AS (
+          SELECT
+            s.duty_class as class_name,
+            ${effectiveViolationScoreSql("v", "r")} as violation_sum
+          FROM signed_sessions s
+          LEFT JOIN duty_violations v
+            ON v.session_id = s.id
+          LEFT JOIN rules r
+            ON r.id = v.rule_id
+          GROUP BY s.duty_class
+        ),
+        weekly_by_class AS (
+          SELECT class_name, points as weekly_points, reason
+          FROM weekly_bonus
+          WHERE week_id=?
+        )
         SELECT
-          s.duty_class as class_name,
-          COALESCE(SUM(b.points), 0) as daily_points,
-          MIN(b.min_score) as min_score
-        FROM signed_sessions s
-        LEFT JOIN daily_bonus b
-          ON b.week_id = ?
-         AND b.date = s.date
-         AND b.class_name = s.duty_class
-        GROUP BY s.duty_class
-      ),
-      vio_by_class AS (
-        SELECT
-          s.duty_class as class_name,
-          COALESCE(SUM(r.score_delta * v.quantity), 0) as violation_sum
-        FROM signed_sessions s
-        LEFT JOIN duty_violations v
-          ON v.session_id = s.id
-        LEFT JOIN rules r
-          ON r.id = v.rule_id
-        GROUP BY s.duty_class
-      ),
-      weekly_by_class AS (
-        SELECT class_name, points as weekly_points, reason
-        FROM weekly_bonus
-        WHERE week_id=?
-      )
-      SELECT
-        cl.grade,
-        cl.class_name,
-        ? as base_points,
-        COALESCE(db.daily_points, 0) as daily_points,
-        COALESCE(wb.weekly_points, 0) as weekly_points,
-        COALESCE(vb.violation_sum, 0) as violation_sum,
-        (? + COALESCE(db.daily_points, 0) + COALESCE(wb.weekly_points, 0)) as plus_points,
-        CASE
-          WHEN COALESCE(vb.violation_sum, 0) < 0 THEN -COALESCE(vb.violation_sum, 0)
-          ELSE 0
-        END as minus_points,
-        (? + COALESCE(db.daily_points, 0) + COALESCE(wb.weekly_points, 0) + COALESCE(vb.violation_sum, 0)) as total_score,
-        db.min_score as min_score,
-        wb.reason as weekly_reason
-      FROM class_list cl
-      LEFT JOIN daily_by_class db
-        ON db.class_name = cl.class_name
-      LEFT JOIN vio_by_class vb
-        ON vb.class_name = cl.class_name
-      LEFT JOIN weekly_by_class wb
-        ON wb.class_name = cl.class_name
-      ORDER BY cl.grade ASC, total_score DESC, cl.class_name ASC
-    `,
-    [weekId, weekId, weekId, BASE_WEEK_POINTS, BASE_WEEK_POINTS, BASE_WEEK_POINTS],
-    cb,
-  )
+          cl.grade,
+          cl.class_name,
+          ? as base_points,
+          COALESCE(db.daily_points, 0) as daily_points,
+          COALESCE(wb.weekly_points, 0) as weekly_points,
+          COALESCE(vb.violation_sum, 0) as violation_sum,
+          (? + COALESCE(db.daily_points, 0) + COALESCE(wb.weekly_points, 0)) as plus_points,
+          CASE
+            WHEN COALESCE(vb.violation_sum, 0) < 0 THEN -COALESCE(vb.violation_sum, 0)
+            ELSE 0
+          END as minus_points,
+          (? + COALESCE(db.daily_points, 0) + COALESCE(wb.weekly_points, 0) + COALESCE(vb.violation_sum, 0)) as total_score,
+          db.min_score as min_score,
+          wb.reason as weekly_reason
+        FROM class_list cl
+        LEFT JOIN daily_by_class db
+          ON db.class_name = cl.class_name
+        LEFT JOIN vio_by_class vb
+          ON vb.class_name = cl.class_name
+        LEFT JOIN weekly_by_class wb
+          ON wb.class_name = cl.class_name
+        ORDER BY cl.grade ASC, total_score DESC, cl.class_name ASC
+      `,
+      [weekId, weekId, weekId, baseScore, baseScore, baseScore],
+      cb,
+    )
+  })
 }
 
 function parseWeekIds(input) {
@@ -397,6 +525,10 @@ function upsertPeriodSummary(table, keyField, key, weekIds, closedAt, cb) {
 }
 
 function loadPeriodSummary(table, keyField, key, cb) {
+  if (table === "month_summaries") return loadMonthSummary(key, cb)
+  if (table === "semester_summaries") return loadSemesterSummary(key, cb)
+  if (table === "year_summaries") return loadYearSummary(key, cb)
+
   db.get(
     `SELECT ${keyField} as period_key, week_ids, closed_at, updated_at FROM ${table} WHERE ${keyField}=? LIMIT 1`,
     [key],
@@ -406,44 +538,412 @@ function loadPeriodSummary(table, keyField, key, cb) {
       let weekIds = []
       try {
         weekIds = JSON.parse(String(row.week_ids || "[]"))
-      } catch {}
+      } catch { }
       cb(null, { period_key: row.period_key, week_ids: weekIds, closed_at: row.closed_at || null, updated_at: row.updated_at || null })
+    },
+  )
+}
+
+async function usesElectronicGradebook() {
+  const raw = await SystemSettingService.get("use_electronic_gradebook", "1")
+  return String(raw || "1") !== "0"
+}
+
+function ensureGradebookUploadsForWeek(weekId, cb) {
+  usesElectronicGradebook()
+    .then((enabled) => {
+      if (!enabled) return cb(null)
+
+      db.all(
+        `
+          SELECT grade, COUNT(*) as upload_count
+          FROM bonus_uploads
+          WHERE week_id=?
+          GROUP BY grade
+        `,
+        [weekId],
+        (err, rows) => {
+          if (err) return cb(err)
+
+          const required = ["10", "11", "12"]
+          const uploaded = new Set((rows || []).map((r) => String(r.grade)))
+          const missing = required.filter((g) => !uploaded.has(g))
+          if (missing.length > 0) {
+            const error = new Error(`Thiếu Sổ đầu bài điện tử cho khối ${missing.join(", ")}`)
+            error.status = 400
+            return cb(error)
+          }
+
+          cb(null)
+        })
+    })
+    .catch((err) => cb(err))
+}
+
+function ensureWeekUnlocked(weekId, cb) {
+  syncWeekStatus(weekId, (err, week) => {
+    if (err) return cb(err)
+    if (!week) return cb(Object.assign(new Error("Week not found"), { status: 404 }))
+    if (week.status === WEEK_STATUSES.SUMMARIZED) {
+      const error = new Error("Week closed")
+      error.status = 403
+      return cb(error)
+    }
+    cb(null)
+  })
+}
+
+function ensureSessionWeekUnlocked(sessionId, cb) {
+  db.get(
+    `SELECT id, week_id FROM duty_sessions WHERE id=? LIMIT 1`,
+    [sessionId],
+    (err, session) => {
+      if (err) return cb(err)
+      if (!session) {
+        const error = new Error("Session not found")
+        error.status = 404
+        return cb(error)
+      }
+      ensureWeekUnlocked(session.week_id, (lockErr) => cb(lockErr, session))
+    },
+  )
+}
+
+function ensureAllWeeksClosed(weekIds, cb) {
+  const ids = (weekIds || []).map((id) => Number(id)).filter((id) => Number.isFinite(id) && id > 0)
+  if (!ids.length) return cb(null)
+
+  const placeholders = ids.map(() => "?").join(",")
+  db.all(
+    `
+      SELECT w.id, w.week_number
+      FROM schedule_weeks w
+      LEFT JOIN week_closings wc
+        ON wc.week_id = w.id
+      WHERE w.id IN (${placeholders})
+        AND wc.closed_at IS NULL
+      ORDER BY w.week_number ASC, w.id ASC
+    `,
+    ids,
+    (err, rows) => {
+      if (err) return cb(err)
+      if ((rows || []).length > 0) {
+        const labels = rows.map((r) => r.week_number || r.id).join(", ")
+        const error = new Error(`Con tuan chua khoa: ${labels}`)
+        error.status = 409
+        return cb(error)
+      }
+      cb(null)
+    },
+  )
+}
+
+function ensureAllMonthsClosed(monthKeys, cb) {
+  const keys = (monthKeys || []).map(String).filter(Boolean)
+  if (!keys.length) return cb(null)
+
+  const placeholders = keys.map(() => "?").join(",")
+  db.all(
+    `
+      SELECT m.month_key
+      FROM months m
+      LEFT JOIN month_summaries ms
+        ON ms.month_key = m.month_key
+      WHERE m.month_key IN (${placeholders})
+        AND ms.closed_at IS NULL
+      ORDER BY ${monthOrderSql("m")} ASC, m.id ASC
+    `,
+    keys,
+    (err, rows) => {
+      if (err) return cb(err)
+      if ((rows || []).length > 0) {
+        const labels = rows.map((r) => r.month_key).join(", ")
+        const error = new Error(`Con thang chua khoa: ${labels}`)
+        error.status = 409
+        return cb(error)
+      }
+      cb(null)
+    },
+  )
+}
+
+function ensureAllSemestersClosed(semesterKeys, cb) {
+  const keys = (semesterKeys || []).map(String).filter(Boolean)
+  if (!keys.length) return cb(null)
+
+  const placeholders = keys.map(() => "?").join(",")
+  db.all(
+    `
+      SELECT (y.name || '-HK' || s.semester_number) as semester_key
+      FROM semesters s
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      LEFT JOIN semester_summaries ss
+        ON ss.semester_key = (y.name || '-HK' || s.semester_number)
+      WHERE (y.name || '-HK' || s.semester_number) IN (${placeholders})
+        AND ss.closed_at IS NULL
+      ORDER BY y.name ASC, s.semester_number ASC
+    `,
+    keys,
+    (err, rows) => {
+      if (err) return cb(err)
+      if ((rows || []).length > 0) {
+        const labels = rows.map((r) => r.semester_key).join(", ")
+        const error = new Error(`Con hoc ky chua khoa: ${labels}`)
+        error.status = 409
+        return cb(error)
+      }
+      cb(null)
+    },
+  )
+}
+
+function loadMonthSummary(key, cb) {
+  db.get(
+    `
+      SELECT
+        m.month_key,
+        COALESCE(ms.week_ids, '[]') as legacy_week_ids,
+        ms.closed_at,
+        ms.updated_at
+      FROM months m
+      LEFT JOIN month_summaries ms
+        ON ms.month_key = m.month_key
+      WHERE m.month_key=?
+      LIMIT 1
+    `,
+    [key],
+    (err, row) => {
+      if (err) return cb(err)
+      const finish = (fallbackRow) => {
+        loadWeekIdsForMonthKey(key, (weekErr, weekIds) => {
+          if (weekErr) return cb(weekErr)
+          if (!row && !fallbackRow) return cb(null, null)
+          cb(null, {
+            period_key: key,
+            month_key: key,
+            week_ids: weekIds.length ? weekIds : parseJsonList(fallbackRow?.week_ids),
+            closed_at: (row || fallbackRow)?.closed_at || null,
+            updated_at: (row || fallbackRow)?.updated_at || null,
+          })
+        })
+      }
+
+      if (row) return finish(null)
+
+      db.get(
+        `SELECT month_key, week_ids, closed_at, updated_at FROM month_summaries WHERE month_key=? LIMIT 1`,
+        [key],
+        (fallbackErr, fallbackRow) => {
+          if (fallbackErr) return cb(fallbackErr)
+          finish(fallbackRow)
+        },
+      )
     },
   )
 }
 
 function loadSemesterSummary(key, cb) {
   db.get(
-    `SELECT semester_key, week_ids, month_keys, closed_at, updated_at FROM semester_summaries WHERE semester_key=? LIMIT 1`,
+    `
+      SELECT
+        s.id,
+        s.semester_number,
+        s.name,
+        y.name as school_year_name,
+        ss.week_ids as legacy_week_ids,
+        ss.month_keys as legacy_month_keys,
+        ss.closed_at,
+        ss.updated_at
+      FROM semesters s
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      LEFT JOIN semester_summaries ss
+        ON ss.semester_key = (y.name || '-HK' || s.semester_number)
+      WHERE (y.name || '-HK' || s.semester_number)=?
+      LIMIT 1
+    `,
     [key],
     (err, row) => {
       if (err) return cb(err)
-      if (!row) return cb(null, null)
-      cb(null, {
-        semester_key: row.semester_key,
-        week_ids: parseJsonList(row.week_ids),
-        month_keys: parseJsonList(row.month_keys),
-        closed_at: row.closed_at || null,
-        updated_at: row.updated_at || null,
-      })
+      const finish = (fallbackRow) => {
+        loadMonthKeysForSemesterKey(key, (monthErr, monthKeys) => {
+          if (monthErr) return cb(monthErr)
+          loadWeekIdsForSemesterKey(key, (weekErr, weekIds) => {
+            if (weekErr) return cb(weekErr)
+            if (!row && !fallbackRow) return cb(null, null)
+            cb(null, {
+              period_key: key,
+              semester_key: key,
+              week_ids: weekIds.length ? weekIds : parseJsonList(fallbackRow?.week_ids),
+              month_keys: monthKeys.length ? monthKeys : parseJsonList(fallbackRow?.month_keys),
+              closed_at: (row || fallbackRow)?.closed_at || null,
+              updated_at: (row || fallbackRow)?.updated_at || null,
+            })
+          })
+        })
+      }
+
+      if (row) return finish(null)
+
+      db.get(
+        `SELECT semester_key, week_ids, month_keys, closed_at, updated_at FROM semester_summaries WHERE semester_key=? LIMIT 1`,
+        [key],
+        (fallbackErr, fallbackRow) => {
+          if (fallbackErr) return cb(fallbackErr)
+          finish(fallbackRow)
+        },
+      )
     },
   )
 }
 
 function loadYearSummary(key, cb) {
   db.get(
-    `SELECT year_key, week_ids, semester_keys, closed_at, updated_at FROM year_summaries WHERE year_key=? LIMIT 1`,
+    `
+      SELECT
+        y.name as year_key,
+        ys.week_ids as legacy_week_ids,
+        ys.semester_keys as legacy_semester_keys,
+        ys.closed_at,
+        ys.updated_at
+      FROM school_years y
+      LEFT JOIN year_summaries ys
+        ON ys.year_key = y.name
+      WHERE y.name=?
+      LIMIT 1
+    `,
     [key],
     (err, row) => {
       if (err) return cb(err)
-      if (!row) return cb(null, null)
-      cb(null, {
-        year_key: row.year_key,
-        week_ids: parseJsonList(row.week_ids),
-        semester_keys: parseJsonList(row.semester_keys),
-        closed_at: row.closed_at || null,
-        updated_at: row.updated_at || null,
-      })
+      const finish = (fallbackRow) => {
+        loadSemesterKeysForYearKey(key, (semesterErr, semesterKeys) => {
+          if (semesterErr) return cb(semesterErr)
+          loadWeekIdsForYearKey(key, (weekErr, weekIds) => {
+            if (weekErr) return cb(weekErr)
+            if (!row && !fallbackRow) return cb(null, null)
+            cb(null, {
+              period_key: key,
+              year_key: key,
+              week_ids: weekIds.length ? weekIds : parseJsonList(fallbackRow?.week_ids),
+              semester_keys: semesterKeys.length ? semesterKeys : parseJsonList(fallbackRow?.semester_keys),
+              closed_at: (row || fallbackRow)?.closed_at || null,
+              updated_at: (row || fallbackRow)?.updated_at || null,
+            })
+          })
+        })
+      }
+
+      if (row) return finish(null)
+
+      db.get(
+        `SELECT year_key, week_ids, semester_keys, closed_at, updated_at FROM year_summaries WHERE year_key=? LIMIT 1`,
+        [key],
+        (fallbackErr, fallbackRow) => {
+          if (fallbackErr) return cb(fallbackErr)
+          finish(fallbackRow)
+        },
+      )
+    },
+  )
+}
+
+function loadWeekIdsForMonthKey(monthKey, cb) {
+  db.all(
+    `
+      SELECT w.id
+      FROM schedule_weeks w
+      JOIN months m
+        ON m.id = w.month_id
+      WHERE m.month_key=?
+      ORDER BY w.week_number ASC, w.start_date ASC, w.id ASC
+    `,
+    [monthKey],
+    (err, rows) => {
+      if (err) return cb(err)
+      cb(null, (rows || []).map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0))
+    },
+  )
+}
+
+function loadMonthKeysForSemesterKey(semesterKey, cb) {
+  db.all(
+    `
+      SELECT m.month_key
+      FROM months m
+      JOIN semesters s
+        ON s.id = m.semester_id
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      WHERE (y.name || '-HK' || s.semester_number)=?
+      ORDER BY ${monthOrderSql("m")} ASC, m.id ASC
+    `,
+    [semesterKey],
+    (err, rows) => {
+      if (err) return cb(err)
+      cb(null, (rows || []).map((r) => String(r.month_key)).filter(Boolean))
+    },
+  )
+}
+
+function loadSemesterKeysForYearKey(yearKey, cb) {
+  db.all(
+    `
+      SELECT (y.name || '-HK' || s.semester_number) as semester_key
+      FROM semesters s
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      WHERE y.name=?
+      ORDER BY s.semester_number ASC
+    `,
+    [yearKey],
+    (err, rows) => {
+      if (err) return cb(err)
+      cb(null, (rows || []).map((r) => String(r.semester_key)).filter(Boolean))
+    },
+  )
+}
+
+function loadWeekIdsForSemesterKey(semesterKey, cb) {
+  db.all(
+    `
+      SELECT w.id
+      FROM schedule_weeks w
+      JOIN months m
+        ON m.id = w.month_id
+      JOIN semesters s
+        ON s.id = m.semester_id
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      WHERE (y.name || '-HK' || s.semester_number)=?
+      ORDER BY ${monthOrderSql("m")} ASC, w.week_number ASC, w.start_date ASC, w.id ASC
+    `,
+    [semesterKey],
+    (err, rows) => {
+      if (err) return cb(err)
+      cb(null, (rows || []).map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0))
+    },
+  )
+}
+
+function loadWeekIdsForYearKey(yearKey, cb) {
+  db.all(
+    `
+      SELECT w.id
+      FROM schedule_weeks w
+      JOIN months m
+        ON m.id = w.month_id
+      JOIN semesters s
+        ON s.id = m.semester_id
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      WHERE y.name=?
+      ORDER BY s.semester_number ASC, ${monthOrderSql("m")} ASC, w.week_number ASC, w.start_date ASC, w.id ASC
+    `,
+    [yearKey],
+    (err, rows) => {
+      if (err) return cb(err)
+      cb(null, (rows || []).map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0))
     },
   )
 }
@@ -463,18 +963,35 @@ function loadWeekIdsForMonths(monthKeys, cb) {
   const placeholders = keys.map(() => "?").join(",")
   db.all(
     `
-      SELECT month_key, week_ids
-      FROM month_summaries
-      WHERE month_key IN (${placeholders})
+      SELECT w.id
+      FROM schedule_weeks w
+      JOIN months m
+        ON m.id = w.month_id
+      WHERE m.month_key IN (${placeholders})
+      ORDER BY ${monthOrderSql("m")} ASC, w.week_number ASC, w.start_date ASC, w.id ASC
     `,
     keys,
     (err, rows) => {
       if (err) return cb(err)
-      const weekSet = new Set()
-      ;(rows || []).forEach((r) => {
-        parseJsonList(r.week_ids).forEach((id) => weekSet.add(Number(id)))
-      })
-      cb(null, Array.from(weekSet).filter((n) => Number.isFinite(n) && n > 0))
+      const ids = (rows || []).map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0)
+      if (ids.length) return cb(null, ids)
+
+      db.all(
+        `
+          SELECT month_key, week_ids
+          FROM month_summaries
+          WHERE month_key IN (${placeholders})
+        `,
+        keys,
+        (fallbackErr, fallbackRows) => {
+          if (fallbackErr) return cb(fallbackErr)
+          const weekSet = new Set()
+            ; (fallbackRows || []).forEach((r) => {
+              parseJsonList(r.week_ids).forEach((id) => weekSet.add(Number(id)))
+            })
+          cb(null, Array.from(weekSet).filter((n) => Number.isFinite(n) && n > 0))
+        },
+      )
     },
   )
 }
@@ -485,18 +1002,39 @@ function loadWeekIdsForSemesters(semesterKeys, cb) {
   const placeholders = keys.map(() => "?").join(",")
   db.all(
     `
-      SELECT semester_key, week_ids
-      FROM semester_summaries
-      WHERE semester_key IN (${placeholders})
+      SELECT w.id
+      FROM schedule_weeks w
+      JOIN months m
+        ON m.id = w.month_id
+      JOIN semesters s
+        ON s.id = m.semester_id
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      WHERE (y.name || '-HK' || s.semester_number) IN (${placeholders})
+      ORDER BY y.name ASC, s.semester_number ASC, ${monthOrderSql("m")} ASC, w.week_number ASC, w.id ASC
     `,
     keys,
     (err, rows) => {
       if (err) return cb(err)
-      const weekSet = new Set()
-      ;(rows || []).forEach((r) => {
-        parseJsonList(r.week_ids).forEach((id) => weekSet.add(Number(id)))
-      })
-      cb(null, Array.from(weekSet).filter((n) => Number.isFinite(n) && n > 0))
+      const ids = (rows || []).map((r) => Number(r.id)).filter((n) => Number.isFinite(n) && n > 0)
+      if (ids.length) return cb(null, ids)
+
+      db.all(
+        `
+          SELECT semester_key, week_ids
+          FROM semester_summaries
+          WHERE semester_key IN (${placeholders})
+        `,
+        keys,
+        (fallbackErr, fallbackRows) => {
+          if (fallbackErr) return cb(fallbackErr)
+          const weekSet = new Set()
+            ; (fallbackRows || []).forEach((r) => {
+              parseJsonList(r.week_ids).forEach((id) => weekSet.add(Number(id)))
+            })
+          cb(null, Array.from(weekSet).filter((n) => Number.isFinite(n) && n > 0))
+        },
+      )
     },
   )
 }
@@ -531,16 +1069,30 @@ function loadAdjustments(adjTable, keyField, key, cb) {
     (err, rows) => {
       if (err) return cb(err)
       const map = new Map()
-      ;(rows || []).forEach((r) => {
-        map.set(String(r.class_name), {
-          class_name: String(r.class_name),
-          plus_points: Number(r.plus_points || 0),
-          minus_points: Number(r.minus_points || 0),
-          reason: String(r.reason || ""),
-          updated_at: r.updated_at || null,
+        ; (rows || []).forEach((r) => {
+          map.set(String(r.class_name), {
+            class_name: String(r.class_name),
+            plus_points: Number(r.plus_points || 0),
+            minus_points: Number(r.minus_points || 0),
+            reason: String(r.reason || ""),
+            updated_at: r.updated_at || null,
+          })
         })
-      })
       cb(null, map)
+    },
+  )
+}
+
+function deleteAdjustment(adjTable, keyField, key, className, cb) {
+  db.run(
+    `
+      DELETE FROM ${adjTable}
+      WHERE ${keyField}=?
+        AND class_name=?
+    `,
+    [key, className],
+    function (err) {
+      cb(err, this?.changes || 0)
     },
   )
 }
@@ -589,7 +1141,7 @@ function computePeriodFromWeeks(weekIds, adjustmentsMap, cb) {
   const acc = new Map()
 
   function mergeRows(rows) {
-    ;(rows || []).forEach((r) => {
+    ; (rows || []).forEach((r) => {
       const key = String(r.class_name)
       const cur =
         acc.get(key) || {
@@ -666,10 +1218,49 @@ function toMonthRows(rows) {
 function normalizeMonthKey(input) {
   const s = String(input || "").trim()
   const m1 = s.match(/^(\d{2})\/(\d{4})$/)
-  if (m1) return `${m1[2]}-${m1[1]}`
+  if (m1) {
+    const month = Number(m1[1])
+    if (month < 1 || month > 12) return null
+    return `${m1[1]}/${m1[2]}`
+  }
   const m2 = s.match(/^(\d{4})-(\d{2})$/)
-  if (m2) return `${m2[1]}-${m2[2]}`
+  if (m2) {
+    const month = Number(m2[2])
+    if (month < 1 || month > 12) return null
+    return `${m2[2]}/${m2[1]}`
+  }
   return null
+}
+
+function monthOrderSql(alias = "m") {
+  return `
+    CASE
+      WHEN ${alias}.month_key ~ '^\\d{2}/\\d{4}$' THEN to_date(${alias}.month_key, 'MM/YYYY')
+      WHEN ${alias}.month_key ~ '^\\d{4}-\\d{2}$' THEN to_date(${alias}.month_key, 'YYYY-MM')
+      ELSE NULL
+    END
+  `
+}
+
+function monthPeriodLabel(monthKey) {
+  const normalized = normalizeMonthKey(monthKey)
+  if (normalized) return `Tháng ${normalized}`
+  return `Tháng ${monthKey}`
+}
+
+function romanNumeral(number) {
+  const romanByNumber = {
+    1: "I",
+    2: "II",
+    3: "III",
+    4: "IV",
+    5: "V",
+    6: "VI",
+    7: "VII",
+    8: "VIII",
+    9: "IX",
+  }
+  return romanByNumber[Number(number)] || String(number || "")
 }
 
 function normalizeYearKey(input) {
@@ -681,8 +1272,8 @@ function normalizeYearKey(input) {
 
 function normalizeSemesterKey(input) {
   const s = String(input || "").trim()
-  // Expect formats like "2025-2026-HK1" / "2025-2026-HK2" / "2025-2026_HK1"
-  const m = s.match(/^(\d{4}-\d{4})[-_ ]?HK([12])$/i)
+  // Expect formats like "2025-2026-HK1" / "2025-2026-HK3" / "2025-2026_HK4"
+  const m = s.match(/^(\d{4}-\d{4})[-_ ]?HK([1-9])$/i)
   if (!m) return null
   return `${m[1]}-HK${m[2]}`
 }
@@ -695,81 +1286,459 @@ function parseClassNatural(name) {
   return { g, num, name: n }
 }
 
+function formatVietnameseDate(date) {
+  const [year, month, day] = String(date || "").split("-")
+  return year && month && day ? `${day}/${month}/${year}` : String(date || "")
+}
+
+function shortDaySheetName(date) {
+  const day = new Date(`${date}T00:00:00`)
+  const labels = ["CN", "T2", "T3", "T4", "T5", "T6", "T7"]
+  const label = Number.isNaN(day.getTime()) ? "Ngày" : labels[day.getDay()]
+  return `${label} ${formatVietnameseDate(date).replace(/\//g, "-")}`.slice(0, 31)
+}
+
+function excelColumnName(columnNumber) {
+  let value = Number(columnNumber || 0)
+  let result = ""
+  while (value > 0) {
+    const remainder = (value - 1) % 26
+    result = String.fromCharCode(65 + remainder) + result
+    value = Math.floor((value - 1) / 26)
+  }
+  return result || "A"
+}
+
+function makeViolationMatrix(rows, classes) {
+  const classNames = classes.map((item) => item.class_name)
+  const byRule = new Map()
+
+  for (const item of rows) {
+    const key = Number(item.rule_id)
+    if (!byRule.has(key)) {
+      byRule.set(key, {
+        rule_id: key,
+        category: String(item.category || "Khác"),
+        rule_name: String(item.rule_name || "Lỗi không xác định"),
+        values: Object.fromEntries(classNames.map((name) => [name, 0])),
+        total_quantity: 0,
+      })
+    }
+    const matrixRow = byRule.get(key)
+    const quantity = Number(item.quantity || 0)
+    matrixRow.values[item.class_name] = Number(matrixRow.values[item.class_name] || 0) + quantity
+    matrixRow.total_quantity += quantity
+  }
+
+  const matrixRows = Array.from(byRule.values()).sort((a, b) =>
+    b.total_quantity - a.total_quantity
+    || a.category.localeCompare(b.category, "vi")
+    || a.rule_name.localeCompare(b.rule_name, "vi"),
+  )
+  const classTotals = Object.fromEntries(classNames.map((name) => [name, 0]))
+  matrixRows.forEach((row) => {
+    classNames.forEach((name) => {
+      classTotals[name] += Number(row.values[name] || 0)
+    })
+  })
+
+  return { rows: matrixRows, class_totals: classTotals }
+}
+
+async function loadViolationStatistics(weekId) {
+  const weekResult = await pool.query(
+    `SELECT id, week_number, start_date, end_date FROM schedule_weeks WHERE id = $1 LIMIT 1`,
+    [weekId],
+  )
+  const week = weekResult.rows[0]
+  if (!week) {
+    const error = new Error("Week not found")
+    error.status = 404
+    throw error
+  }
+
+  const previousWeekResult = await pool.query(
+    `SELECT id, week_number, start_date, end_date
+     FROM schedule_weeks
+     WHERE start_date < $1
+     ORDER BY start_date DESC, id DESC
+     LIMIT 1`,
+    [week.start_date],
+  )
+  const previousWeek = previousWeekResult.rows[0] || null
+
+  const [classesResult, rowsResult, signedSessionsResult, previousTotalResult] = await Promise.all([
+    pool.query(
+      `
+        SELECT name AS class_name, grade
+        FROM classes
+        WHERE is_active = 1
+           OR name IN (
+             SELECT DISTINCT duty_class
+             FROM duty_sessions
+             WHERE week_id = $1 AND status = 'signed'
+           )
+        ORDER BY grade ASC, name ASC
+      `,
+      [weekId],
+    ),
+    pool.query(
+      `
+        SELECT
+          s.date,
+          s.duty_class AS class_name,
+          COALESCE(c.grade, 0) AS grade,
+          v.rule_id,
+          COALESCE(r.category, 'Khác') AS category,
+          COALESCE(r.name, 'Lỗi không xác định') AS rule_name,
+          SUM(${effectiveViolationQuantitySql("v")}) AS quantity
+        FROM duty_sessions s
+        JOIN duty_violations v ON v.session_id = s.id
+        LEFT JOIN rules r ON r.id = v.rule_id
+        LEFT JOIN classes c ON c.name = s.duty_class
+        WHERE s.week_id = $1
+          AND s.status = 'signed'
+        GROUP BY s.date, s.duty_class, c.grade, v.rule_id, r.category, r.name
+        HAVING SUM(${effectiveViolationQuantitySql("v")}) > 0
+        ORDER BY s.date ASC, category ASC, rule_name ASC, s.duty_class ASC
+      `,
+      [weekId],
+    ),
+    pool.query(
+      `
+        SELECT date, COUNT(*)::int AS count
+        FROM duty_sessions
+        WHERE week_id = $1 AND status = 'signed'
+        GROUP BY date
+        ORDER BY date ASC
+      `,
+      [weekId],
+    ),
+    previousWeek
+      ? pool.query(
+          `
+            SELECT COALESCE(SUM(${effectiveViolationQuantitySql("v")}), 0) AS total_quantity
+            FROM duty_sessions s
+            JOIN duty_violations v ON v.session_id = s.id
+            WHERE s.week_id = $1 AND s.status = 'signed'
+          `,
+          [previousWeek.id],
+        )
+      : Promise.resolve({ rows: [{ total_quantity: 0 }] }),
+  ])
+
+  const classes = classesResult.rows.map((item) => ({
+    class_name: String(item.class_name),
+    grade: Number(item.grade || 0),
+  })).sort((a, b) => {
+    const aa = parseClassNatural(a.class_name)
+    const bb = parseClassNatural(b.class_name)
+    return aa.g - bb.g || aa.num - bb.num || aa.name.localeCompare(bb.name, "vi")
+  })
+  const rows = rowsResult.rows.map((item) => ({ ...item, quantity: Number(item.quantity || 0), grade: Number(item.grade || 0) }))
+  const matrix = makeViolationMatrix(rows, classes)
+  const totalQuantity = rows.reduce((sum, item) => sum + item.quantity, 0)
+  const byClass = classes.map((item) => ({
+    ...item,
+    total_quantity: Number(matrix.class_totals[item.class_name] || 0),
+  })).sort((a, b) => b.total_quantity - a.total_quantity || a.class_name.localeCompare(b.class_name, "vi"))
+  const gradeMap = new Map()
+  byClass.forEach((item) => {
+    if (!gradeMap.has(item.grade)) gradeMap.set(item.grade, 0)
+    gradeMap.set(item.grade, gradeMap.get(item.grade) + item.total_quantity)
+  })
+  const byGrade = [10, 11, 12].map((grade) => ({ grade, total_quantity: Number(gradeMap.get(grade) || 0) }))
+  const byRule = matrix.rows.map((item) => ({
+    rule_id: item.rule_id,
+    category: item.category,
+    rule_name: item.rule_name,
+    total_quantity: item.total_quantity,
+  })).sort((a, b) => b.total_quantity - a.total_quantity || a.rule_name.localeCompare(b.rule_name, "vi"))
+  const dayMap = new Map(signedSessionsResult.rows.map((item) => [String(item.date), 0]))
+  rows.forEach((item) => dayMap.set(item.date, Number(dayMap.get(item.date) || 0) + item.quantity))
+  const byDay = Array.from(dayMap, ([date, total_quantity]) => ({ date, total_quantity })).sort((a, b) => a.date.localeCompare(b.date))
+  const rowsByDay = new Map()
+  rows.forEach((item) => {
+    if (!rowsByDay.has(item.date)) rowsByDay.set(item.date, [])
+    rowsByDay.get(item.date).push(item)
+  })
+  const previousTotal = Number(previousTotalResult.rows[0]?.total_quantity || 0)
+
+  return {
+    week,
+    previous_week: previousWeek ? { ...previousWeek, total_quantity: previousTotal } : null,
+    classes,
+    summary: {
+      total_quantity: totalQuantity,
+      affected_class_count: byClass.filter((item) => item.total_quantity > 0).length,
+      rule_count: byRule.length,
+      signed_session_count: signedSessionsResult.rows.reduce((sum, item) => sum + Number(item.count || 0), 0),
+      peak_date: byDay.length ? byDay.reduce((top, item) => item.total_quantity > top.total_quantity ? item : top) : null,
+      previous_delta: previousWeek ? totalQuantity - previousTotal : null,
+    },
+    by_grade: byGrade,
+    by_class: byClass,
+    by_rule: byRule,
+    by_day: byDay,
+    matrix,
+    days: byDay.map((item) => ({
+      ...item,
+      matrix: makeViolationMatrix(rowsByDay.get(item.date) || [], classes),
+    })),
+  }
+}
+
+function addViolationMatrixSheet(workbook, title, subtitle, matrix, classes) {
+  const sheet = workbook.addWorksheet(title)
+  const baseFont = { name: "Times New Roman", size: 11 }
+  const header = ["STT", "Nhóm lỗi", "Tên lỗi", "Tổng", ...classes.map((item) => item.class_name)]
+  sheet.columns = [
+    { width: 7 },
+    { width: 20 },
+    { width: 38 },
+    { width: 11 },
+    ...classes.map(() => ({ width: 10 })),
+  ]
+  const finalColumn = excelColumnName(header.length)
+  sheet.mergeCells(`A1:${finalColumn}1`)
+  sheet.getCell("A1").value = "THỐNG KÊ VI PHẠM NỀ NẾP"
+  sheet.getCell("A1").font = { ...baseFont, size: 14, bold: true }
+  sheet.getCell("A1").alignment = { horizontal: "center", vertical: "middle" }
+  sheet.mergeCells(`A2:${finalColumn}2`)
+  sheet.getCell("A2").value = subtitle
+  sheet.getCell("A2").font = { ...baseFont, bold: true }
+  sheet.getCell("A2").alignment = { horizontal: "center", vertical: "middle" }
+  const headerRow = sheet.getRow(4)
+  headerRow.values = header
+  headerRow.font = { ...baseFont, bold: true }
+  headerRow.alignment = { horizontal: "center", vertical: "middle", wrapText: true }
+  headerRow.height = 32
+  headerRow.eachCell((cell) => {
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFD9EAF7" } }
+  })
+  const largestTotal = Math.max(1, ...matrix.rows.map((item) => Number(item.total_quantity || 0)))
+  matrix.rows.forEach((item, index) => {
+    const row = sheet.getRow(index + 5)
+    row.values = [index + 1, item.category, item.rule_name, item.total_quantity, ...classes.map((entry) => Number(item.values[entry.class_name] || 0))]
+    row.height = 20
+    const ratio = Number(item.total_quantity || 0) / largestTotal
+    const totalCell = row.getCell(4)
+    totalCell.font = { ...baseFont, bold: true }
+    totalCell.fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: ratio >= 0.7 ? "FFF4CCCC" : ratio >= 0.35 ? "FFFFE699" : "FFE2F0D9" },
+    }
+  })
+  const totalRow = sheet.getRow(matrix.rows.length + 5)
+  totalRow.values = ["", "", "TỔNG", matrix.rows.reduce((sum, item) => sum + item.total_quantity, 0), ...classes.map((entry) => Number(matrix.class_totals[entry.class_name] || 0))]
+  totalRow.font = { ...baseFont, bold: true }
+  totalRow.eachCell((cell) => {
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFF2CC" } }
+  })
+  sheet.eachRow({ includeEmpty: false }, (row) => {
+    row.eachCell((cell, columnNumber) => {
+      cell.font = cell.font ? { ...baseFont, bold: Boolean(cell.font.bold) } : { ...baseFont }
+      cell.alignment = { horizontal: columnNumber <= 3 ? "left" : "center", vertical: "middle", wrapText: true }
+      cell.border = {
+        top: { style: "thin", color: { argb: "FFB7C9D6" } },
+        left: { style: "thin", color: { argb: "FFB7C9D6" } },
+        bottom: { style: "thin", color: { argb: "FFB7C9D6" } },
+        right: { style: "thin", color: { argb: "FFB7C9D6" } },
+      }
+    })
+  })
+  sheet.pageSetup = { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0 }
+  return sheet
+}
+
+function styleReportTable(sheet, startRow, startColumn, headers, rows, widths) {
+  widths.forEach((width, index) => {
+    sheet.getColumn(startColumn + index).width = width
+  })
+  const headerRow = sheet.getRow(startRow)
+  headers.forEach((header, index) => {
+    const cell = headerRow.getCell(startColumn + index)
+    cell.value = header
+    cell.font = { name: "Times New Roman", size: 11, bold: true }
+    cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true }
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFD9EAF7" } }
+  })
+  rows.forEach((values, rowIndex) => {
+    const row = sheet.getRow(startRow + rowIndex + 1)
+    values.forEach((value, columnIndex) => {
+      const cell = row.getCell(startColumn + columnIndex)
+      cell.value = value
+      cell.font = { name: "Times New Roman", size: 11 }
+      cell.alignment = { horizontal: columnIndex === 0 ? "left" : "center", vertical: "middle", wrapText: true }
+    })
+  })
+  for (let rowIndex = startRow; rowIndex < startRow + Math.max(1, rows.length + 1); rowIndex += 1) {
+    for (let columnIndex = startColumn; columnIndex < startColumn + headers.length; columnIndex += 1) {
+      sheet.getRow(rowIndex).getCell(columnIndex).border = {
+        top: { style: "thin", color: { argb: "FFB7C9D6" } },
+        left: { style: "thin", color: { argb: "FFB7C9D6" } },
+        bottom: { style: "thin", color: { argb: "FFB7C9D6" } },
+        right: { style: "thin", color: { argb: "FFB7C9D6" } },
+      }
+    }
+  }
+}
+
+function addViolationReportSheet(workbook, statistics) {
+  const sheet = workbook.addWorksheet("Báo cáo")
+  const baseFont = { name: "Times New Roman", size: 11 }
+  const weekTitle = `Tuần ${statistics.week.week_number}: ${formatVietnameseDate(statistics.week.start_date)} - ${formatVietnameseDate(statistics.week.end_date)}`
+  sheet.columns = [{ width: 29 }, { width: 14 }, { width: 4 }, { width: 20 }, { width: 14 }, { width: 4 }, { width: 34 }, { width: 14 }]
+  sheet.mergeCells("A1:H1")
+  sheet.getCell("A1").value = "BÁO CÁO"
+  sheet.getCell("A1").font = { ...baseFont, size: 15, bold: true }
+  sheet.getCell("A1").alignment = { horizontal: "center", vertical: "middle" }
+  sheet.mergeCells("A2:H2")
+  sheet.getCell("A2").value = weekTitle
+  sheet.getCell("A2").font = { ...baseFont, bold: true }
+  sheet.getCell("A2").alignment = { horizontal: "center", vertical: "middle" }
+
+  const metrics = [
+    ["Tổng lượt vi phạm", statistics.summary.total_quantity],
+    ["Lớp có phát sinh", statistics.summary.affected_class_count],
+    ["Lỗi đã phát sinh", statistics.summary.rule_count],
+    ["Phiếu đã ký", statistics.summary.signed_session_count],
+  ]
+  metrics.forEach(([label, value], index) => {
+    const column = index * 2 + 1
+    const labelCell = sheet.getRow(4).getCell(column)
+    const valueCell = sheet.getRow(5).getCell(column)
+    sheet.mergeCells(4, column, 4, column + 1)
+    sheet.mergeCells(5, column, 5, column + 1)
+    labelCell.value = label
+    labelCell.font = { ...baseFont, bold: true }
+    labelCell.alignment = { horizontal: "center", vertical: "middle" }
+    labelCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFD9EAF7" } }
+    valueCell.value = value
+    valueCell.font = { ...baseFont, size: 14, bold: true }
+    valueCell.alignment = { horizontal: "center", vertical: "middle" }
+  })
+
+  styleReportTable(sheet, 8, 1, ["Khối", "Tổng lượt"], statistics.by_grade.map((item) => [`Khối ${item.grade}`, item.total_quantity]), [29, 14])
+  styleReportTable(sheet, 8, 4, ["Lớp cần lưu ý", "Tổng lượt"], statistics.by_class.filter((item) => item.total_quantity > 0).slice(0, 10).map((item) => [item.class_name, item.total_quantity]), [20, 14])
+  styleReportTable(sheet, 8, 7, ["Lỗi cần quán triệt", "Tổng lượt"], statistics.by_rule.slice(0, 10).map((item) => [item.rule_name, item.total_quantity]), [34, 14])
+  styleReportTable(sheet, 21, 1, ["Ngày", "Tổng lượt"], statistics.by_day.map((item) => [formatVietnameseDate(item.date), item.total_quantity]), [29, 14])
+  const comparisonText = statistics.previous_week
+    ? `So với tuần ${statistics.previous_week.week_number}: ${statistics.summary.previous_delta > 0 ? "+" : ""}${statistics.summary.previous_delta} lượt vi phạm.`
+    : "Chưa có dữ liệu tuần trước để đối chiếu."
+  sheet.mergeCells("D21:H21")
+  sheet.getCell("D21").value = "Nhận định nhanh"
+  sheet.getCell("D21").font = { ...baseFont, bold: true }
+  sheet.getCell("D21").alignment = { horizontal: "center", vertical: "middle" }
+  sheet.getCell("D21").fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFD9EAF7" } }
+  sheet.mergeCells("D22:H24")
+  sheet.getCell("D22").value = comparisonText
+  sheet.getCell("D22").font = baseFont
+  sheet.getCell("D22").alignment = { horizontal: "left", vertical: "middle", wrapText: true }
+  ;["D21", "D22"].forEach((address) => {
+    sheet.getCell(address).border = {
+      top: { style: "thin", color: { argb: "FFB7C9D6" } },
+      left: { style: "thin", color: { argb: "FFB7C9D6" } },
+      bottom: { style: "thin", color: { argb: "FFB7C9D6" } },
+      right: { style: "thin", color: { argb: "FFB7C9D6" } },
+    }
+  })
+  sheet.getRow(1).height = 25
+  sheet.getRow(2).height = 20
+  sheet.getRow(5).height = 28
+  sheet.pageSetup = { orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 1 }
+}
+
+async function exportViolationStatisticsWorkbook(res, statistics) {
+  const workbook = new ExcelJS.Workbook()
+  const weekTitle = `Tuần ${statistics.week.week_number}: ${formatVietnameseDate(statistics.week.start_date)} - ${formatVietnameseDate(statistics.week.end_date)}`
+  addViolationReportSheet(workbook, statistics)
+  addViolationMatrixSheet(workbook, "Tổng hợp", weekTitle, statistics.matrix, statistics.classes)
+  statistics.days.forEach((day) => {
+    addViolationMatrixSheet(workbook, shortDaySheetName(day.date), `Ngày ${formatVietnameseDate(day.date)} | ${weekTitle}`, day.matrix, statistics.classes)
+  })
+  const buffer = await workbook.xlsx.writeBuffer()
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+  res.setHeader("Content-Disposition", `attachment; filename="thong_ke_vi_pham_tuan_${statistics.week.week_number || statistics.week.id}.xlsx"`)
+  res.send(Buffer.from(buffer))
+}
+
 function exportExcelWorkbookForPeriod(res, opts) {
   const { fileName, periodTitleByGrade, periodLine2, rowsByGrade } = opts
   const workbook = new ExcelJS.Workbook()
   const baseFont = { name: "Times New Roman", size: 12 }
 
-  ;([10, 11, 12]).forEach((g) => {
-    const list = (rowsByGrade[g] || []).slice()
+    ; ([10, 11, 12]).forEach((g) => {
+      const list = (rowsByGrade[g] || []).slice()
 
-    // Order rows by class name (10A1..), but keep rank/note computed by score.
-    list.sort((a, b) => {
-      const aa = parseClassNatural(a.class_name)
-      const bb = parseClassNatural(b.class_name)
-      if (aa.g !== bb.g) return aa.g - bb.g
-      if (aa.num !== bb.num) return aa.num - bb.num
-      return aa.name.localeCompare(bb.name)
-    })
+      // Order rows by class name (10A1..), but keep rank/note computed by score.
+      list.sort((a, b) => {
+        const aa = parseClassNatural(a.class_name)
+        const bb = parseClassNatural(b.class_name)
+        if (aa.g !== bb.g) return aa.g - bb.g
+        if (aa.num !== bb.num) return aa.num - bb.num
+        return aa.name.localeCompare(bb.name)
+      })
 
-    const ws = workbook.addWorksheet(`Khoi ${g}`)
+      const ws = workbook.addWorksheet(`Khoi ${g}`)
 
-    ws.columns = [
-      { header: "Lớp", key: "class_name", width: 10 },
-      { header: "Điểm cộng", key: "plus_points", width: 14 },
-      { header: "Điểm trừ", key: "minus_points", width: 14 },
-      { header: "Tổng điểm", key: "total_score", width: 14 },
-      { header: "Xếp hạng", key: "rank", width: 10 },
-      { header: "Ghi chú", key: "note", width: 20 },
-    ]
+      ws.columns = [
+        { header: "Lớp", key: "class_name", width: 10 },
+        { header: "Điểm cộng", key: "plus_points", width: 14 },
+        { header: "Điểm trừ", key: "minus_points", width: 14 },
+        { header: "Tổng điểm", key: "total_score", width: 14 },
+        { header: "Xếp hạng", key: "rank", width: 10 },
+        { header: "Ghi chú", key: "note", width: 20 },
+      ]
 
-    const title = String(periodTitleByGrade(g))
-    const line2 = String(periodLine2)
+      const title = String(periodTitleByGrade(g))
+      const line2 = String(periodLine2)
 
-    ws.mergeCells("A1:F2")
-    ws.getCell("A1").value = title
-    ws.getCell("A1").font = { ...baseFont, bold: true }
-    ws.getCell("A1").alignment = { horizontal: "center", vertical: "middle" }
+      ws.mergeCells("A1:F2")
+      ws.getCell("A1").value = title
+      ws.getCell("A1").font = { ...baseFont, bold: true }
+      ws.getCell("A1").alignment = { horizontal: "center", vertical: "middle" }
 
-    ws.mergeCells("A3:F3")
-    ws.getCell("A3").value = line2
-    ws.getCell("A3").font = { ...baseFont, bold: true }
-    ws.getCell("A3").alignment = { horizontal: "center", vertical: "middle" }
+      ws.mergeCells("A3:F3")
+      ws.getCell("A3").value = line2
+      ws.getCell("A3").font = { ...baseFont, bold: true }
+      ws.getCell("A3").alignment = { horizontal: "center", vertical: "middle" }
 
-    const headerRow = ws.getRow(4)
-    headerRow.values = ["Lớp", "Điểm cộng", "Điểm trừ", "Tổng điểm", "Xếp hạng", "Ghi chú"]
-    headerRow.font = { ...baseFont, bold: true }
-    headerRow.alignment = { horizontal: "center", vertical: "middle" }
-    headerRow.height = 18
+      const headerRow = ws.getRow(4)
+      headerRow.values = ["Lớp", "Điểm cộng", "Điểm trừ", "Tổng điểm", "Xếp hạng", "Ghi chú"]
+      headerRow.font = { ...baseFont, bold: true }
+      headerRow.alignment = { horizontal: "center", vertical: "middle" }
+      headerRow.height = 18
 
-    let rowIndex = 5
-    list.forEach((r) => {
-      const row = ws.getRow(rowIndex++)
-      row.getCell(1).value = String(r.class_name)
-      row.getCell(2).value = Number(r.plus_points || 0)
-      row.getCell(3).value = Number(r.minus_points || 0)
-      row.getCell(4).value = Number(r.total_score || 0)
-      row.getCell(5).value = Number(r.rank || 0)
-      const note = String(r.note || "")
-      row.getCell(6).value = note
-      if (note) row.getCell(6).font = { ...baseFont, bold: true }
-      row.height = 16
-    })
+      let rowIndex = 5
+      list.forEach((r) => {
+        const row = ws.getRow(rowIndex++)
+        row.getCell(1).value = String(r.class_name)
+        row.getCell(2).value = Number(r.plus_points || 0)
+        row.getCell(3).value = Number(r.minus_points || 0)
+        row.getCell(4).value = Number(r.total_score || 0)
+        row.getCell(5).value = Number(r.rank || 0)
+        const note = String(r.note || "")
+        row.getCell(6).value = note
+        if (note) row.getCell(6).font = { ...baseFont, bold: true }
+        row.height = 16
+      })
 
-    ws.eachRow({ includeEmpty: false }, (row) => {
-      row.eachCell((cell) => {
-        if (!cell.font) cell.font = { ...baseFont }
-        if (!cell.alignment)
-          cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true }
-        cell.border = {
-          top: { style: "thin", color: { argb: "FFD9E2F3" } },
-          left: { style: "thin", color: { argb: "FFD9E2F3" } },
-          bottom: { style: "thin", color: { argb: "FFD9E2F3" } },
-          right: { style: "thin", color: { argb: "FFD9E2F3" } },
-        }
+      ws.eachRow({ includeEmpty: false }, (row) => {
+        row.eachCell((cell) => {
+          if (!cell.font) cell.font = { ...baseFont }
+          if (!cell.alignment)
+            cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true }
+          cell.border = {
+            top: { style: "thin", color: { argb: "FFD9E2F3" } },
+            left: { style: "thin", color: { argb: "FFD9E2F3" } },
+            bottom: { style: "thin", color: { argb: "FFD9E2F3" } },
+            right: { style: "thin", color: { argb: "FFD9E2F3" } },
+          }
+        })
       })
     })
-  })
 
   workbook.xlsx
     .writeBuffer()
@@ -786,15 +1755,16 @@ function exportExcelWorkbookForPeriod(res, opts) {
     })
 }
 
-function exportExcelWorkbookForMonth(res, opts) {
-  const { fileName, periodTitleByGrade, periodLine2, rowsByGrade } = opts
+function exportExcelWorkbookForWeek(res, { fileName, week, rowsByGrade }) {
   const workbook = new ExcelJS.Workbook()
-  const baseFont = { name: "Times New Roman", size: 12 }
+  const baseFont = { name: "Times New Roman", size: 13 }
+  const formatDDMM = (iso) => {
+    const parts = String(iso || "").split("-")
+    return parts.length === 3 ? `${parts[2]}/${parts[1]}` : ""
+  }
 
-  ;([10, 11, 12]).forEach((g) => {
-    const list = (rowsByGrade[g] || []).slice()
-
-    list.sort((a, b) => {
+  ;[10, 11, 12].forEach((grade) => {
+    const rows = (rowsByGrade[grade] || []).slice().sort((a, b) => {
       const aa = parseClassNatural(a.class_name)
       const bb = parseClassNatural(b.class_name)
       if (aa.g !== bb.g) return aa.g - bb.g
@@ -802,21 +1772,18 @@ function exportExcelWorkbookForMonth(res, opts) {
       return aa.name.localeCompare(bb.name)
     })
 
-    const ws = workbook.addWorksheet(`Khoi ${g}`)
+    const ws = workbook.addWorksheet(`Khối ${grade}`)
     ws.columns = [
-      { header: "Lớp", key: "class_name", width: 10 },
-      { header: "Tổng tuần", key: "week_total", width: 14 },
-      { header: "Cộng, trừ tháng", key: "month_adjust_points", width: 16 },
-      { header: "Tổng điểm", key: "total_score", width: 14 },
-      { header: "Xếp hạng", key: "rank", width: 10 },
-      { header: "Ghi chú", key: "note", width: 20 },
+      { width: 10 },
+      { width: 14 },
+      { width: 14 },
+      { width: 14 },
+      { width: 10 },
+      { width: 20 },
     ]
 
-    const title = String(periodTitleByGrade(g))
-    const line2 = String(periodLine2)
-
     ws.mergeCells("A1:F2")
-    ws.getCell("A1").value = title
+    ws.getCell("A1").value = `KẾT QUẢ THI ĐUA CỜ ĐỎ KHỐI ${grade}`
     ws.getCell("A1").font = { ...baseFont, bold: true }
     ws.getCell("A1").alignment = { horizontal: "center", vertical: "middle" }
     ws.getCell("A1").fill = {
@@ -826,7 +1793,7 @@ function exportExcelWorkbookForMonth(res, opts) {
     }
 
     ws.mergeCells("A3:F3")
-    ws.getCell("A3").value = line2
+    ws.getCell("A3").value = `Tuần ${week.week_number}: Từ ngày ${formatDDMM(week.start_date)} đến ngày ${formatDDMM(week.end_date)}`
     ws.getCell("A3").font = { ...baseFont, bold: true }
     ws.getCell("A3").alignment = { horizontal: "center", vertical: "middle" }
     ws.getCell("A3").fill = {
@@ -836,24 +1803,24 @@ function exportExcelWorkbookForMonth(res, opts) {
     }
 
     const headerRow = ws.getRow(4)
-    headerRow.values = ["Lớp", "Tổng tuần", "Cộng, trừ tháng", "Tổng điểm", "Xếp hạng", "Ghi chú"]
+    headerRow.values = ["Lớp", "Điểm cộng", "Điểm trừ", "Tổng điểm", "Xếp hạng", "Ghi chú"]
     headerRow.font = { ...baseFont, bold: true }
     headerRow.alignment = { horizontal: "center", vertical: "middle" }
     headerRow.height = 18
 
     let rowIndex = 5
-    list.forEach((r) => {
+    for (const item of rows) {
       const row = ws.getRow(rowIndex++)
-      row.getCell(1).value = String(r.class_name)
-      row.getCell(2).value = Number(r.week_total || 0)
-      row.getCell(3).value = Number(r.month_adjust_points || 0)
-      row.getCell(4).value = Number(r.total_score || 0)
-      row.getCell(5).value = Number(r.rank || 0)
-      const note = String(r.note || "").toUpperCase()
+      row.getCell(1).value = String(item.class_name || "")
+      row.getCell(2).value = Number(item.plus_points || 0)
+      row.getCell(3).value = Number(item.minus_points || 0)
+      row.getCell(4).value = Number(item.total_score || 0)
+      row.getCell(5).value = Number(item.rank || 0)
+      const note = String(item.note || "")
       row.getCell(6).value = note
-      if (note) row.getCell(6).font = { ...baseFont, bold: true }
+      row.height = 16
 
-      const noteUpper = note
+      const noteUpper = note.toUpperCase()
       let fill = null
       if (noteUpper.includes("HẠNG NHẤT")) {
         fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFF0000" } }
@@ -865,30 +1832,148 @@ function exportExcelWorkbookForMonth(res, opts) {
         fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } }
       }
       if (fill) {
-        for (let c = 1; c <= 6; c += 1) {
-          const cell = row.getCell(c)
-          cell.fill = fill
-          cell.font = { ...baseFont, bold: true }
+        for (let column = 1; column <= 6; column += 1) {
+          row.getCell(column).fill = fill
+          row.getCell(column).font = { ...baseFont, bold: true }
         }
       }
-      row.height = 16
-    })
+    }
 
     ws.eachRow({ includeEmpty: false }, (row) => {
       row.eachCell((cell) => {
         if (!cell.font) cell.font = { ...baseFont }
+        else cell.font = { ...baseFont, bold: Boolean(cell.font.bold) }
         if (!cell.alignment) {
           cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true }
+        } else {
+          cell.alignment = { ...cell.alignment, wrapText: true }
         }
         cell.border = {
-          top: { style: "thin" },
-          left: { style: "thin" },
-          bottom: { style: "thin" },
-          right: { style: "thin" },
+          top: { style: "thin", color: { argb: "FF000000" } },
+          left: { style: "thin", color: { argb: "FF000000" } },
+          bottom: { style: "thin", color: { argb: "FF000000" } },
+          right: { style: "thin", color: { argb: "FF000000" } },
         }
       })
     })
   })
+
+  workbook.xlsx
+    .writeBuffer()
+    .then((buffer) => {
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      )
+      res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`)
+      res.send(Buffer.from(buffer))
+    })
+    .catch((err) => res.status(500).json({ error: err?.message || "Export failed" }))
+}
+
+function exportExcelWorkbookForMonth(res, opts) {
+  const { fileName, periodTitleByGrade, periodLine2, rowsByGrade } = opts
+  const workbook = new ExcelJS.Workbook()
+  const baseFont = { name: "Times New Roman", size: 12 }
+
+    ; ([10, 11, 12]).forEach((g) => {
+      const list = (rowsByGrade[g] || []).slice()
+
+      list.sort((a, b) => {
+        const aa = parseClassNatural(a.class_name)
+        const bb = parseClassNatural(b.class_name)
+        if (aa.g !== bb.g) return aa.g - bb.g
+        if (aa.num !== bb.num) return aa.num - bb.num
+        return aa.name.localeCompare(bb.name)
+      })
+
+      const ws = workbook.addWorksheet(`Khoi ${g}`)
+      ws.columns = [
+        { header: "Lớp", key: "class_name", width: 10 },
+        { header: "Tổng tuần", key: "week_total", width: 14 },
+        { header: "Cộng, trừ tháng", key: "month_adjust_points", width: 16 },
+        { header: "Tổng điểm", key: "total_score", width: 14 },
+        { header: "Xếp hạng", key: "rank", width: 10 },
+        { header: "Ghi chú", key: "note", width: 20 },
+      ]
+
+      const title = String(periodTitleByGrade(g))
+      const line2 = String(periodLine2)
+
+      ws.mergeCells("A1:F2")
+      ws.getCell("A1").value = title
+      ws.getCell("A1").font = { ...baseFont, bold: true }
+      ws.getCell("A1").alignment = { horizontal: "center", vertical: "middle" }
+      ws.getCell("A1").fill = {
+        type: "pattern",
+        pattern: "solid",
+        fgColor: { argb: "FFFFA500" },
+      }
+
+      ws.mergeCells("A3:F3")
+      ws.getCell("A3").value = line2
+      ws.getCell("A3").font = { ...baseFont, bold: true }
+      ws.getCell("A3").alignment = { horizontal: "center", vertical: "middle" }
+      ws.getCell("A3").fill = {
+        type: "pattern",
+        pattern: "solid",
+        fgColor: { argb: "FF91D14E" },
+      }
+
+      const headerRow = ws.getRow(4)
+      headerRow.values = ["Lớp", "Tổng tuần", "Cộng, trừ tháng", "Tổng điểm", "Xếp hạng", "Ghi chú"]
+      headerRow.font = { ...baseFont, bold: true }
+      headerRow.alignment = { horizontal: "center", vertical: "middle" }
+      headerRow.height = 18
+
+      let rowIndex = 5
+      list.forEach((r) => {
+        const row = ws.getRow(rowIndex++)
+        row.getCell(1).value = String(r.class_name)
+        row.getCell(2).value = Number(r.week_total || 0)
+        row.getCell(3).value = Number(r.month_adjust_points || 0)
+        row.getCell(4).value = Number(r.total_score || 0)
+        row.getCell(5).value = Number(r.rank || 0)
+        const note = String(r.note || "").toUpperCase()
+        row.getCell(6).value = note
+        if (note) row.getCell(6).font = { ...baseFont, bold: true }
+
+        const noteUpper = note
+        let fill = null
+        if (noteUpper.includes("HẠNG NHẤT")) {
+          fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFF0000" } }
+        } else if (noteUpper.includes("HẠNG NHÌ")) {
+          fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0170C1" } }
+        } else if (noteUpper.includes("HẠNG BA")) {
+          fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0FAFED" } }
+        } else if (noteUpper.includes("HẠNG CHÓT")) {
+          fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } }
+        }
+        if (fill) {
+          for (let c = 1; c <= 6; c += 1) {
+            const cell = row.getCell(c)
+            cell.fill = fill
+            cell.font = { ...baseFont, bold: true }
+          }
+        }
+        row.height = 16
+      })
+
+      ws.eachRow({ includeEmpty: false }, (row) => {
+        row.eachCell((cell) => {
+          if (!cell.font) cell.font = { ...baseFont }
+          if (!cell.alignment) {
+            cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true }
+          }
+          cell.border = {
+            top: { style: "thin" },
+            left: { style: "thin" },
+            bottom: { style: "thin" },
+            right: { style: "thin" },
+          }
+        })
+      })
+    })
 
   workbook.xlsx
     .writeBuffer()
@@ -906,27 +1991,370 @@ function exportExcelWorkbookForMonth(res, opts) {
 }
 
 function writeWeeklyScores(weekId, rows, cb) {
-  db.serialize(() => {
-    db.run("DELETE FROM weekly_scores WHERE week_id=?", [weekId])
+  ; (async () => {
+    try {
+      await db.withTransaction(async () => {
+        await db.run("DELETE FROM weekly_scores WHERE week_id=?", [weekId])
+        for (const r of rows || []) {
+          await db.run(
+            `
+              INSERT INTO weekly_scores
+              (week_id,class_name,score,updated_at)
+              VALUES(?,?,?,?)
+            `,
+            [weekId, r.class_name, r.score, time.now()],
+          )
+        }
+      })
+      cb(null)
+    } catch (err) {
+      cb(err)
+    }
+  })()
+}
 
-    const stmt = db.prepare(`
-      INSERT INTO weekly_scores
-      (week_id,class_name,score,updated_at)
-      VALUES(?,?,?,?)
-    `)
+function periodToRowsByGrade(rows) {
+  const grouped = { 10: [], 11: [], 12: [] }
 
-    rows.forEach((r) => {
-      stmt.run([weekId, r.class_name, r.score, time.now()])
+  for (const row of rows || []) {
+    const grade = Number(row.grade || 0)
+    if (!grouped[grade]) grouped[grade] = []
+    grouped[grade].push({
+      ...row,
+      total_score: Number(row.total_score || 0),
+      plus_points: Number(row.plus_points || 0),
+      minus_points: Number(row.minus_points || 0),
+    })
+  }
+
+  Object.keys(grouped).forEach((grade) => {
+    const sorted = grouped[grade].sort((a, b) => {
+      const ds = Number(b.total_score || 0) - Number(a.total_score || 0)
+      if (ds !== 0) return ds
+      const aa = parseClassNatural(a.class_name)
+      const bb = parseClassNatural(b.class_name)
+      if (aa.g !== bb.g) return aa.g - bb.g
+      if (aa.num !== bb.num) return aa.num - bb.num
+      return aa.name.localeCompare(bb.name)
+    })
+    grouped[grade] = annotateNotesAndRanks(sorted)
+  })
+
+  return grouped
+}
+
+function writePeriodScores(table, keyField, key, rowsByGrade, cb) {
+  ; (async () => {
+    try {
+      await db.withTransaction(async () => {
+        await db.run(`DELETE FROM ${table} WHERE ${keyField}=?`, [key])
+
+        const grades = Object.keys(rowsByGrade || {})
+          .map((value) => Number(value))
+          .filter((value) => Number.isFinite(value))
+          .sort((a, b) => a - b)
+
+        for (const grade of grades) {
+          for (const row of rowsByGrade[grade] || []) {
+            await db.run(
+              `
+                INSERT INTO ${table}
+                (${keyField}, class_name, grade, plus_points, minus_points, total_score, rank, note, updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(${keyField}, class_name)
+                DO UPDATE SET
+                  grade=excluded.grade,
+                  plus_points=excluded.plus_points,
+                  minus_points=excluded.minus_points,
+                  total_score=excluded.total_score,
+                  rank=excluded.rank,
+                  note=excluded.note,
+                  updated_at=excluded.updated_at
+              `,
+              [
+                key,
+                row.class_name,
+                Number(row.grade || grade || 0),
+                Number(row.plus_points || 0),
+                Number(row.minus_points || 0),
+                Number(row.total_score || 0),
+                Number(row.rank || 0),
+                String(row.note || ""),
+                time.now(),
+              ],
+            )
+          }
+        }
+      })
+      cb(null)
+    } catch (err) {
+      cb(err)
+    }
+  })()
+}
+
+function loadPeriodScores(table, keyField, key, cb) {
+  db.all(
+    `
+      SELECT
+        ${keyField} as period_key,
+        class_name,
+        grade,
+        plus_points,
+        minus_points,
+        total_score,
+        rank,
+        note,
+        updated_at
+      FROM ${table}
+      WHERE ${keyField}=?
+      ORDER BY grade ASC, rank ASC, total_score DESC, class_name ASC
+    `,
+    [key],
+    (err, rows) => {
+      if (err) return cb(err)
+      cb(null, rows || [])
+    },
+  )
+}
+
+function classGrade(className) {
+  const grade = parseInt(String(className || "").trim(), 10)
+  return Number.isFinite(grade) ? grade : 0
+}
+
+function findClassSummary(scoresByGrade, className) {
+  const normalized = String(className || "").trim().toUpperCase()
+  const grade = classGrade(normalized)
+  const rows = scoresByGrade?.[grade] || []
+  return rows.find((row) => String(row.class_name || "").trim().toUpperCase() === normalized) || null
+}
+
+function buildClassPeriodPayload({ periodType, key, meta, scoresByGrade, className }) {
+  const grade = classGrade(className)
+  const ranking = scoresByGrade?.[grade] || []
+  const mySummary = findClassSummary(scoresByGrade, className)
+
+  return {
+    period_type: periodType,
+    period_key: key,
+    closed_at: meta?.closed_at || null,
+    week_ids: meta?.week_ids || [],
+    month_keys: meta?.month_keys || [],
+    semester_keys: meta?.semester_keys || [],
+    scores_by_grade: scoresByGrade,
+    ranking,
+    my_summary: mySummary,
+    stats: {
+      class_count: ranking.length,
+      week_count: (meta?.week_ids || []).length,
+      month_count: (meta?.month_keys || []).length,
+      semester_count: (meta?.semester_keys || []).length,
+      my_rank: mySummary?.rank || null,
+    },
+  }
+}
+
+function loadComputedPeriodSummary(periodType, key, cb) {
+  const configByType = {
+    month: {
+      keyField: "month_key",
+      scoreTable: "month_scores",
+      adjustmentTable: "month_adjustments",
+      loadSummary: loadMonthSummary,
+      transformRows: toMonthRows,
+    },
+    semester: {
+      keyField: "semester_key",
+      scoreTable: "semester_scores",
+      adjustmentTable: "semester_adjustments",
+      loadSummary: loadSemesterSummary,
+      transformRows: (rows) => rows || [],
+    },
+    year: {
+      keyField: "year_key",
+      scoreTable: "year_scores",
+      adjustmentTable: "year_adjustments",
+      loadSummary: loadYearSummary,
+      transformRows: (rows) => rows || [],
+    },
+  }
+  const config = configByType[periodType]
+  if (!config) return cb(Object.assign(new Error("Invalid period"), { status: 400 }))
+
+  config.loadSummary(key, (metaErr, meta) => {
+    if (metaErr) return cb(metaErr)
+    if (!meta) return cb(Object.assign(new Error("Period not found"), { status: 404 }))
+
+    if (meta.closed_at) {
+      return loadPeriodScores(config.scoreTable, config.keyField, key, (scoreErr, scores) => {
+        if (scoreErr) return cb(scoreErr)
+        cb(null, { meta, scores_by_grade: periodToRowsByGrade(scores || []) })
+      })
+    }
+
+    const weekIds = meta.week_ids || []
+    if (!weekIds.length) {
+      return cb(null, { meta, scores_by_grade: periodToRowsByGrade([]) })
+    }
+
+    loadAdjustments(config.adjustmentTable, config.keyField, key, (adjustErr, adjustments) => {
+      if (adjustErr) return cb(adjustErr)
+      computePeriodFromWeeks(weekIds, adjustments, (computeErr, rawRows) => {
+        if (computeErr) return cb(computeErr)
+        const rows = config.transformRows(rawRows || [])
+        cb(null, { meta, scores_by_grade: periodToRowsByGrade(rows) })
+      })
+    })
+  })
+}
+
+function loadComputedWeekSummary(weekId, cb) {
+  db.get(`SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId], (weekErr, week) => {
+    if (weekErr) return cb(weekErr)
+    if (!week) return cb(Object.assign(new Error("Week not found"), { status: 404 }))
+
+    isWeekClosed(weekId, (closedErr, closed, closedAt) => {
+      if (closedErr) return cb(closedErr)
+      weekBreakdowns(weekId, (breakdownErr, rows) => {
+        if (breakdownErr) return cb(breakdownErr)
+        const scoresByGrade = periodToRowsByGrade(rows || [])
+        const scores = []
+        Object.keys(scoresByGrade).forEach((grade) => {
+          ; (scoresByGrade[grade] || []).forEach((row) => {
+            scores.push({
+              class_name: row.class_name,
+              score: Number(row.total_score || 0),
+              rank: row.rank,
+              updated_at: null,
+            })
+          })
+        })
+        cb(null, {
+          week,
+          closed_at: closed ? closedAt || null : null,
+          scores_by_grade: scoresByGrade,
+          scores: closed ? scores : [],
+        })
+      })
+    })
+  })
+}
+
+async function loadCurrentPeriodTree() {
+  const configuredYear =
+    normalizeYearKey(await SystemSettingService.get("school_year", "2026-2027")) || "2026-2027"
+
+  const schoolYear =
+    (await db.get(
+      `
+        SELECT id, name as year_key, start_year, end_year
+        FROM school_years
+        WHERE name=?
+        LIMIT 1
+      `,
+      [configuredYear],
+    )) || { id: null, year_key: configuredYear }
+
+  const semesters = await db.all(
+    `
+      SELECT
+        s.id,
+        s.school_year_id,
+        s.semester_number,
+        s.name,
+        (y.name || '-HK' || s.semester_number) as semester_key,
+        ss.closed_at
+      FROM semesters s
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      LEFT JOIN semester_summaries ss
+        ON ss.semester_key = (y.name || '-HK' || s.semester_number)
+      WHERE y.name=?
+      ORDER BY s.semester_number ASC, s.id ASC
+    `,
+    [configuredYear],
+  )
+
+  const months = await db.all(
+    `
+      SELECT
+        m.id,
+        m.semester_id,
+        m.month_number,
+        m.month_key,
+        m.name,
+        (y.name || '-HK' || s.semester_number) as semester_key,
+        ms.closed_at
+      FROM months m
+      JOIN semesters s
+        ON s.id = m.semester_id
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      LEFT JOIN month_summaries ms
+        ON ms.month_key = m.month_key
+      WHERE y.name=?
+      ORDER BY s.semester_number ASC, ${monthOrderSql("m")} ASC, m.id ASC
+    `,
+    [configuredYear],
+  )
+
+  const weeks = await db.all(
+    `
+      SELECT
+        w.id,
+        w.week_number,
+        w.start_date,
+        w.end_date,
+        w.month_id,
+        m.month_key,
+        (y.name || '-HK' || s.semester_number) as semester_key,
+        wc.closed_at
+      FROM schedule_weeks w
+      JOIN months m
+        ON m.id = w.month_id
+      JOIN semesters s
+        ON s.id = m.semester_id
+      JOIN school_years y
+        ON y.id = s.school_year_id
+      LEFT JOIN week_closings wc
+        ON wc.week_id = w.id
+      WHERE y.name=?
+      ORDER BY s.semester_number ASC, ${monthOrderSql("m")} ASC, w.week_number ASC, w.start_date ASC, w.id ASC
+    `,
+    [configuredYear],
+  )
+
+  const weeksByMonth = new Map()
+    ; (weeks || []).forEach((week) => {
+      const key = String(week.month_key)
+      if (!weeksByMonth.has(key)) weeksByMonth.set(key, [])
+      weeksByMonth.get(key).push(week)
     })
 
-    stmt.finalize((err) => cb(err))
-  })
+  const monthsBySemester = new Map()
+    ; (months || []).forEach((month) => {
+      const key = String(month.semester_key)
+      if (!monthsBySemester.has(key)) monthsBySemester.set(key, [])
+      monthsBySemester.get(key).push({
+        ...month,
+        weeks: weeksByMonth.get(String(month.month_key)) || [],
+      })
+    })
+
+  return {
+    school_year: schoolYear,
+    semesters: (semesters || []).map((semester) => ({
+      ...semester,
+      months: monthsBySemester.get(String(semester.semester_key)) || [],
+    })),
+  }
 }
 
 function computeViolationHash(sessionId, cb) {
   db.all(
     `
-      SELECT rule_id, quantity, note
+      SELECT rule_id, score_delta_snapshot, quantity, note
       FROM duty_violations
       WHERE session_id=?
       ORDER BY rule_id ASC, note ASC, id ASC
@@ -936,12 +2364,28 @@ function computeViolationHash(sessionId, cb) {
       if (err) return cb(err)
       const normalized = rows.map((r) => ({
         rule_id: Number(r.rule_id),
+        score_delta_snapshot: Number(r.score_delta_snapshot || 0),
         quantity: Number(r.quantity || 0),
         note: String(r.note || ""),
       }))
-      const json = JSON.stringify(normalized)
-      const hash = crypto.createHash("sha256").update(json).digest("hex")
-      cb(null, hash)
+      db.all(
+        `SELECT file_path, file_name, mime_type, byte_size, sort_order FROM duty_evidence_images WHERE session_id=? ORDER BY sort_order ASC, id ASC`,
+        [sessionId],
+        (evidenceErr, evidenceRows) => {
+          if (evidenceErr) return cb(evidenceErr)
+          const snapshot = {
+            violations: normalized,
+            evidences: (evidenceRows || []).map((item) => ({
+              file_path: String(item.file_path || ""),
+              file_name: String(item.file_name || ""),
+              mime_type: String(item.mime_type || ""),
+              byte_size: Number(item.byte_size || 0),
+              sort_order: Number(item.sort_order || 0),
+            })),
+          }
+          cb(null, crypto.createHash("sha256").update(JSON.stringify(snapshot)).digest("hex"))
+        },
+      )
     },
   )
 }
@@ -1016,18 +2460,7 @@ function syncSignedStatusAfterChange(sessionId, action, cb) {
           [sessionId],
           (err) => {
             if (err) return cb(err)
-            db.run(
-              `
-                INSERT INTO duty_revision_logs
-                (session_id,action,created_at)
-                VALUES(?,?,?)
-              `,
-              [sessionId, action, time.now()],
-              (err) => {
-                if (err) return cb(err)
-                cb(null, { changed: true })
-              },
-            )
+            cb(null, { changed: true, previousStatus: "signed", nextStatus: "draft" })
           },
         )
       })
@@ -1035,7 +2468,7 @@ function syncSignedStatusAfterChange(sessionId, action, cb) {
   )
 }
 
-function aggregateSessions(whereSql, params, cb){
+function aggregateSessions(whereSql, params, cb) {
 
   db.all(
     `
@@ -1049,9 +2482,13 @@ function aggregateSessions(whereSql, params, cb){
         s.created_at,
         s.signed_at,
         ds.photo_path as signature_photo_path,
-        COALESCE(SUM(r.score_delta * v.quantity), 0) as violation_score,
+        ds.signature_svg,
+        ds.signature_width,
+        ds.signature_height,
+        COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
+        ${effectiveViolationScoreSql("v", "r")} as violation_score,
         COALESCE(MAX(b.points), 0) as bonus_points,
-        COALESCE(SUM(r.score_delta * v.quantity), 0) + COALESCE(MAX(b.points), 0) as total_score
+        ${effectiveViolationScoreSql("v", "r")} + COALESCE(MAX(b.points), 0) as total_score
       FROM duty_sessions s
       LEFT JOIN duty_violations v
         ON v.session_id = s.id
@@ -1072,7 +2509,11 @@ function aggregateSessions(whereSql, params, cb){
         s.status,
         s.created_at,
         s.signed_at,
-        ds.photo_path
+        ds.photo_path,
+        ds.signature_svg,
+        ds.signature_width,
+        ds.signature_height,
+        ds.confirmation_method
       ORDER BY s.date DESC, s.id DESC
     `,
     params,
@@ -1086,34 +2527,38 @@ function aggregateSessions(whereSql, params, cb){
 GET CURRENT DUTY SESSION
 */
 router.get(
-"/current",
-requireLogin,
-requireRole(["co_do"]),
-(req,res)=>{
+  "/current",
+  requireLogin,
+  requireRole(["co_do"]),
+  (req, res) => {
 
-  const today = time.today()
-  const redClass = req.session.user?.class_name
+    const today = time.today()
+    const redClass = req.session.user?.class_name
 
-  getWeekForDate(today, (err, week) => {
+    getWeekForDate(today, (err, week) => {
 
-    if (err) return res.status(500).json({ error: err.message })
-    if (!week) return res.json({})
-
-    isWeekClosed(week.id, (err, closed) => {
       if (err) return res.status(500).json({ error: err.message })
-      // Auto-create today's sessions for all assignments (non-Sunday) when the new day starts.
-      if (!closed && !isSunday(today)) {
-        ensureDailySessionsForDate({ weekId: week.id, date: today }, () => {})
-      }
-    })
+      if (!week) return res.json({})
 
-    db.get(`
+      isWeekClosed(week.id, (err, closed) => {
+        if (err) return res.status(500).json({ error: err.message })
+        // Auto-create today's sessions for all assignments (non-Sunday) when the new day starts.
+        if (!closed && !isSunday(today)) {
+          ensureDailySessionsForDate({ weekId: week.id, date: today }, () => { })
+        }
+      })
+
+      db.get(`
       SELECT
         s.*,
         COALESCE(b.points, 0) as bonus_points,
         b.min_score as bonus_min_score,
         b.source as bonus_source,
         ds.photo_path as signature_photo_path,
+        ds.signature_svg,
+        ds.signature_width,
+        ds.signature_height,
+        COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
         ds.signed_at as signature_signed_at
       FROM duty_sessions s
       LEFT JOIN daily_bonus b
@@ -1127,82 +2572,84 @@ requireRole(["co_do"]),
       ORDER BY s.id DESC
       LIMIT 1
     `,
-    [today, redClass, week.id],
-    (err,session)=>{
+        [today, redClass, week.id],
+        (err, session) => {
 
-      if(err) return res.status(500).json({error:err.message})
+          if (err) return res.status(500).json({ error: err.message })
 
-      if(!session){
-        return res.json({})
-      }
+          if (!session) {
+            return res.json({})
+          }
 
-      db.all(`
+          db.all(`
         SELECT v.id,v.rule_id,v.quantity,v.note,
-               r.name,r.score_delta
+               ${exemptedViolationQuantitySql("v")} AS exempted_quantity,
+               ${effectiveViolationQuantitySql("v")} AS effective_quantity,
+               r.name,COALESCE(v.score_delta_snapshot, r.score_delta) AS score_delta
         FROM duty_violations v
         LEFT JOIN rules r
         ON r.id=v.rule_id
         WHERE v.session_id=?
         ORDER BY v.id DESC
       `,
-      [session.id],
-      (err,violations)=>{
+            [session.id],
+            (err, violations) => {
 
-        res.json({
-          session,
-          violations
+              res.json({
+                session,
+                violations
+              })
+
+            })
+
         })
-
-      })
 
     })
 
   })
-
-})
 
 
 /*
 CREATE DUTY SESSION
 */
 router.post(
-"/create",
-requireLogin,
-requireRole(["co_do"]),
-(req,res)=>{
+  "/create",
+  requireLogin,
+  requireRole(["co_do"]),
+  (req, res) => {
 
-  const today = time.today()
-  const redClass = req.session.user?.class_name
-  if(!redClass) return res.status(400).json({error:"Missing class"})
+    const today = time.today()
+    const redClass = req.session.user?.class_name
+    if (!redClass) return res.status(400).json({ error: "Missing class" })
 
-  getWeekForDate(today, (err, week) => {
-    if (err) return res.status(500).json({ error: err.message })
-    if (!week) return res.status(400).json({ error: "No active week" })
-
-    isWeekClosed(week.id, (err, closed) => {
+    getWeekForDate(today, (err, week) => {
       if (err) return res.status(500).json({ error: err.message })
-      if (closed) return res.status(403).json({ error: "Week closed" })
+      if (!week) return res.status(400).json({ error: "No active week" })
 
-      // Enforce schedule assignment for this week.
-      db.get(
-        `
+      isWeekClosed(week.id, (err, closed) => {
+        if (err) return res.status(500).json({ error: err.message })
+        if (closed) return res.status(403).json({ error: "Week closed" })
+
+        // Enforce schedule assignment for this week.
+        db.get(
+          `
           SELECT duty_class
           FROM schedule_assignments
           WHERE week_id=?
             AND red_class=?
           LIMIT 1
         `,
-        [week.id, redClass],
-        (err, row) => {
-          if (err) return res.status(500).json({ error: err.message })
-          const dutyClass = row?.duty_class
-          if (!dutyClass) {
-            return res.status(400).json({ error: "No assignment" })
-          }
+          [week.id, redClass],
+          (err, row) => {
+            if (err) return res.status(500).json({ error: err.message })
+            const dutyClass = row?.duty_class
+            if (!dutyClass) {
+              return res.status(400).json({ error: "No assignment" })
+            }
 
-  // Idempotent create: a class can only have one duty session per day.
-  db.get(
-    `
+            // Idempotent create: a class can only have one duty session per day.
+            db.get(
+              `
       SELECT id
       FROM duty_sessions
       WHERE date=?
@@ -1211,55 +2658,55 @@ requireRole(["co_do"]),
       ORDER BY id DESC
       LIMIT 1
     `,
-    [today, redClass, week.id],
-    (err,existing)=>{
+              [today, redClass, week.id],
+              (err, existing) => {
 
-      if(err){
-        return res.status(500).json({error:err.message})
-      }
+                if (err) {
+                  return res.status(500).json({ error: err.message })
+                }
 
-      if(existing){
-        return res.json({
-          success:true,
-          existing:true,
-          session_id:existing.id
-        })
-      }
+                if (existing?.id) {
+                  return res.json({
+                    success: true,
+                    existing: true,
+                    session_id: existing.id
+                  })
+                }
 
-      db.run(`
+                db.run(`
         INSERT INTO duty_sessions
         (week_id,date,red_class,duty_class,status,created_at)
         VALUES(?,?,?,?,?,?)
       `,
-      [
-        week.id,
-        today,
-        redClass,
-        dutyClass,
-        "draft",
-        time.now()
-      ],
-      function(err){
+                  [
+                    week.id,
+                    today,
+                    redClass,
+                    dutyClass,
+                    "draft",
+                    time.now()
+                  ],
+                  function (err) {
 
-        if(err){
-          return res.status(500).json({error:err.message})
-        }
+                    if (err) {
+                      return res.status(500).json({ error: err.message })
+                    }
 
-        res.json({
-          success:true,
-          existing:false,
-          session_id:this.lastID
-        })
+                    res.json({
+                      success: true,
+                      existing: false,
+                      session_id: this.lastID
+                    })
 
+                  })
+
+              }
+            )
+          }
+        )
       })
-
-    }
-  )
-        }
-      )
     })
   })
-})
 
 /*
 CO_DO: sessions of my duty_class in current week
@@ -1268,11 +2715,11 @@ router.get(
   "/my/week",
   requireLogin,
   requireRole(["co_do"]),
-  (req,res)=>{
+  (req, res) => {
 
     const today = time.today()
     const redClass = req.session.user?.class_name
-    if(!redClass) return res.status(400).json({error:"Missing class"})
+    if (!redClass) return res.status(400).json({ error: "Missing class" })
 
     getWeekForDate(today, (err, week) => {
       if (err) return res.status(500).json({ error: err.message })
@@ -1280,7 +2727,7 @@ router.get(
 
       isWeekClosed(week.id, (err, closed) => {
         if (!err && !closed && !isSunday(today)) {
-          ensureDailySessionsForDate({ weekId: week.id, date: today }, () => {})
+          ensureDailySessionsForDate({ weekId: week.id, date: today }, () => { })
         }
       })
 
@@ -1323,7 +2770,7 @@ router.get(
   (req, res) => {
     db.all(
       `
-        SELECT w.id, w.week_number, w.start_date, w.end_date, c.closed_at
+        SELECT w.id, w.week_number, w.start_date, w.end_date, w.start_datetime, w.end_datetime, w.status, c.closed_at
         FROM schedule_weeks w
         LEFT JOIN week_closings c
           ON c.week_id = w.id
@@ -1359,11 +2806,11 @@ router.get(
         if (!week) return res.status(404).json({ error: "Week not found" })
 
         const today = time.today()
-        const isCurrentWeek = week.start_date <= today && today <= week.end_date
+        const isCurrentWeek = isWeekCurrent(week)
 
         isWeekClosed(week.id, (err, closed) => {
           if (!err && !closed && isCurrentWeek && !isSunday(today)) {
-            ensureDailySessionsForDate({ weekId: week.id, date: today }, () => {})
+            ensureDailySessionsForDate({ weekId: week.id, date: today }, () => { })
           }
 
           db.get(
@@ -1403,7 +2850,7 @@ router.get(
   "/my/session/:id",
   requireLogin,
   requireRole(["co_do"]),
-  (req,res)=>{
+  (req, res) => {
 
     const id = req.params.id
     const redClass = req.session.user?.class_name
@@ -1415,7 +2862,12 @@ router.get(
           COALESCE(b.points, 0) as bonus_points,
           b.min_score as bonus_min_score,
           b.source as bonus_source,
+          b.periods_json as bonus_periods_json,
           ds.photo_path as signature_photo_path,
+          ds.signature_svg,
+          ds.signature_width,
+          ds.signature_height,
+          COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
           ds.signed_at as signature_signed_at
         FROM duty_sessions s
         JOIN schedule_assignments a
@@ -1431,13 +2883,13 @@ router.get(
         LIMIT 1
       `,
       [redClass, id],
-        (err,session)=>{
+      (err, session) => {
 
-        if(err) return res.status(500).json({error:err.message})
-        if(!session) return res.status(404).json({error:"Session not found"})
+        if (err) return res.status(500).json({ error: err.message })
+        if (!session) return res.status(404).json({ error: "Session not found" })
 
         db.get(
-          `SELECT id,week_number,start_date,end_date FROM schedule_weeks WHERE id=? LIMIT 1`,
+          `SELECT id,week_number,start_date,end_date,start_datetime,end_datetime,status FROM schedule_weeks WHERE id=? LIMIT 1`,
           [session.week_id],
           (err, week) => {
             if (err) return res.status(500).json({ error: err.message })
@@ -1445,7 +2897,9 @@ router.get(
             db.all(
               `
                 SELECT v.id,v.rule_id,v.quantity,v.note,
-                       r.category,r.name,r.score_delta
+                       ${exemptedViolationQuantitySql("v")} AS exempted_quantity,
+                       ${effectiveViolationQuantitySql("v")} AS effective_quantity,
+                       r.category,r.name,COALESCE(v.score_delta_snapshot, r.score_delta) AS score_delta
                 FROM duty_violations v
                 LEFT JOIN rules r
                   ON r.id=v.rule_id
@@ -1453,8 +2907,8 @@ router.get(
                 ORDER BY v.id DESC
               `,
               [id],
-              (err,violations)=>{
-                if(err) return res.status(500).json({error:err.message})
+              (err, violations) => {
+                if (err) return res.status(500).json({ error: err.message })
                 res.json({ session, week: week || null, violations })
               }
             )
@@ -1467,161 +2921,412 @@ router.get(
   }
 )
 
+/*
+CO_DO: duty-session evidence images
+*/
+router.get(
+  "/session/:id/evidences",
+  requireLogin,
+  requireRole(["co_do", "admin"]),
+  async (req, res) => {
+    try {
+      const sessionId = Number(req.params.id)
+      const user = req.session.user
+      const sessionResult = user?.role === "admin"
+        ? await pool.query(`SELECT id FROM duty_sessions WHERE id = $1 LIMIT 1`, [sessionId])
+        : await pool.query(
+          `SELECT id FROM duty_sessions WHERE id = $1 AND red_class = $2 LIMIT 1`,
+          [sessionId, user?.class_name],
+        )
+      if (!sessionResult.rows[0]) throw dutyEvidenceError(404, "Không tìm thấy Phiếu trực.")
+
+      const evidenceResult = await pool.query(
+        `
+          SELECT id, file_name, mime_type, byte_size, sort_order, created_at
+          FROM duty_evidence_images
+          WHERE session_id = $1
+          ORDER BY sort_order ASC, id ASC
+        `,
+        [sessionId],
+      )
+      res.json({
+        images: evidenceResult.rows.map((image) => ({
+          ...image,
+          url: `/api/duty/evidence/${image.id}/file`,
+        })),
+      })
+    } catch (error) {
+      res.status(error.status || 500).json({ error: error.message || "Không thể tải ảnh minh chứng." })
+    }
+  },
+)
+
+router.post(
+  "/session/:id/evidences",
+  requireLogin,
+  requireRole(["co_do"]),
+  uploadDutyEvidenceImages,
+  async (req, res) => {
+    const uploadedFiles = Array.isArray(req.files) ? req.files : []
+    let client = null
+
+    try {
+      const sessionId = Number(req.params.id)
+      const redClass = req.session.user?.class_name
+      await ensureSignedSnapshotAsync(sessionId)
+      client = await pool.connect()
+      await client.query("BEGIN")
+
+      const sessionResult = await client.query(
+        `
+          SELECT s.id, s.week_id
+          FROM duty_sessions s
+          WHERE s.id = $1 AND s.red_class = $2
+          FOR UPDATE
+        `,
+        [sessionId, redClass],
+      )
+      const session = sessionResult.rows[0]
+      if (!session) throw dutyEvidenceError(404, "Không tìm thấy Phiếu trực.")
+
+      const closingResult = await client.query(
+        `SELECT 1 FROM week_closings WHERE week_id = $1 AND closed_at IS NOT NULL LIMIT 1`,
+        [session.week_id],
+      )
+      if (closingResult.rows[0]) throw dutyEvidenceError(403, "Tuần đã được khóa.")
+
+      const countResult = await client.query(
+        `SELECT COUNT(*)::int AS count FROM duty_evidence_images WHERE session_id = $1`,
+        [sessionId],
+      )
+      const existingCount = Number(countResult.rows[0]?.count || 0)
+      if (existingCount + uploadedFiles.length > DUTY_EVIDENCE_LIMIT) {
+        throw dutyEvidenceError(400, `Mỗi Phiếu trực chỉ được lưu tối đa ${DUTY_EVIDENCE_LIMIT} ảnh minh chứng.`)
+      }
+
+      const now = time.now()
+      const images = []
+      for (const [index, file] of uploadedFiles.entries()) {
+        const imageResult = await client.query(
+          `
+            INSERT INTO duty_evidence_images
+            (session_id, file_path, file_name, mime_type, byte_size, sort_order, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING id, file_name, mime_type, byte_size, sort_order, created_at
+          `,
+          [
+            sessionId,
+            file.filename,
+            sanitizeDutyEvidenceFileName(file.originalname),
+            file.mimetype,
+            file.size,
+            existingCount + index,
+            now,
+          ],
+        )
+        const image = imageResult.rows[0]
+        images.push({ ...image, url: `/api/duty/evidence/${image.id}/file` })
+      }
+
+      await client.query(
+        `INSERT INTO duty_revision_logs (session_id, action, created_at, actor_id, actor_role, metadata) VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [sessionId, "edit:add_evidence", now, req.session.user?.class_id || null, req.session.user?.role || null, JSON.stringify({ actor_name: req.session.user?.username || req.session.user?.class_name || null, count: uploadedFiles.length })],
+      )
+      await client.query("COMMIT")
+      const statusResult = await syncSignedStatusAfterChangeAsync(sessionId, "edit:add_evidence")
+      await pool.query(
+        `
+          UPDATE duty_revision_logs
+          SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb
+          WHERE id = (
+            SELECT id FROM duty_revision_logs
+            WHERE session_id = $2 AND action = 'edit:add_evidence' AND metadata ->> 'count' = $3
+            ORDER BY id DESC LIMIT 1
+          )
+        `,
+        [JSON.stringify({ status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus || null, new_status: statusResult?.nextStatus || null }), sessionId, String(uploadedFiles.length)],
+      )
+      const currentSession = await pool.query(
+        `SELECT status, signed_at FROM duty_sessions WHERE id = $1 LIMIT 1`,
+        [sessionId],
+      )
+      res.status(201).json({
+        images,
+        status: currentSession.rows[0]?.status || null,
+        signed_at: currentSession.rows[0]?.signed_at || null,
+        status_changed: Boolean(statusResult?.changed),
+        previous_status: statusResult?.previousStatus || null,
+        next_status: statusResult?.nextStatus || currentSession.rows[0]?.status || null,
+      })
+    } catch (error) {
+      if (client) await client.query("ROLLBACK")
+      if (uploadedFiles.length) removeDutyEvidenceFiles(uploadedFiles)
+      res.status(error.status || 500).json({ error: error.message || "Không thể thêm ảnh minh chứng." })
+    } finally {
+      client?.release()
+    }
+  },
+)
+
+router.delete(
+  "/evidence/:id",
+  requireLogin,
+  requireRole(["co_do"]),
+  async (req, res) => {
+    let client = null
+    try {
+      const imageId = Number(req.params.id)
+      const redClass = req.session.user?.class_name
+      const ownerImage = await pool.query(`SELECT image.session_id FROM duty_evidence_images image JOIN duty_sessions session ON session.id = image.session_id WHERE image.id = $1 AND session.red_class = $2 LIMIT 1`, [imageId, redClass])
+      if (ownerImage.rows[0]) await ensureSignedSnapshotAsync(ownerImage.rows[0].session_id)
+      client = await pool.connect()
+      await client.query("BEGIN")
+
+      const imageResult = await client.query(
+        `
+          SELECT image.id, image.file_path, image.session_id, session.week_id
+          FROM duty_evidence_images image
+          JOIN duty_sessions session ON session.id = image.session_id
+          WHERE image.id = $1 AND session.red_class = $2
+          FOR UPDATE
+        `,
+        [imageId, redClass],
+      )
+      const image = imageResult.rows[0]
+      if (!image) throw dutyEvidenceError(404, "Không tìm thấy ảnh minh chứng.")
+
+      const closingResult = await client.query(
+        `SELECT 1 FROM week_closings WHERE week_id = $1 AND closed_at IS NOT NULL LIMIT 1`,
+        [image.week_id],
+      )
+      if (closingResult.rows[0]) throw dutyEvidenceError(403, "Tuần đã được khóa.")
+
+      await client.query(`DELETE FROM duty_evidence_images WHERE id = $1`, [imageId])
+      await client.query(
+        `INSERT INTO duty_revision_logs (session_id, action, created_at, actor_id, actor_role, metadata) VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+        [image.session_id, "edit:remove_evidence", time.now(), req.session.user?.class_id || null, req.session.user?.role || null, JSON.stringify({ actor_name: req.session.user?.username || req.session.user?.class_name || null, image_id: imageId })],
+      )
+      await client.query("COMMIT")
+      const statusResult = await syncSignedStatusAfterChangeAsync(image.session_id, "edit:remove_evidence")
+      await pool.query(
+        `
+          UPDATE duty_revision_logs
+          SET metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb
+          WHERE id = (
+            SELECT id FROM duty_revision_logs
+            WHERE session_id = $2 AND action = 'edit:remove_evidence' AND metadata ->> 'image_id' = $3
+            ORDER BY id DESC LIMIT 1
+          )
+        `,
+        [JSON.stringify({ status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus || null, new_status: statusResult?.nextStatus || null }), image.session_id, String(imageId)],
+      )
+      removeDutyEvidenceFiles([{ filePath: image.file_path }])
+      const currentSession = await pool.query(`SELECT status, signed_at FROM duty_sessions WHERE id = $1 LIMIT 1`, [image.session_id])
+      res.json({ success: true, status: currentSession.rows[0]?.status || null, signed_at: currentSession.rows[0]?.signed_at || null, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus || null, next_status: statusResult?.nextStatus || currentSession.rows[0]?.status || null })
+    } catch (error) {
+      if (client) await client.query("ROLLBACK")
+      res.status(error.status || 500).json({ error: error.message || "Không thể xóa ảnh minh chứng." })
+    } finally {
+      client?.release()
+    }
+  },
+)
+
+router.get("/evidence/:id/file", requireLogin, async (req, res) => {
+  try {
+    const imageId = Number(req.params.id)
+    const user = req.session.user
+    const imageResult = await pool.query(
+      `
+        SELECT image.file_path, image.file_name, image.mime_type, session.red_class
+        FROM duty_evidence_images image
+        JOIN duty_sessions session ON session.id = image.session_id
+        WHERE image.id = $1
+        LIMIT 1
+      `,
+      [imageId],
+    )
+    const image = imageResult.rows[0]
+    if (!image) throw dutyEvidenceError(404, "Không tìm thấy ảnh minh chứng.")
+    if (user?.role !== "admin" && image.red_class !== user?.class_name) {
+      throw dutyEvidenceError(403, "Bạn không có quyền xem ảnh minh chứng này.")
+    }
+
+    const diskPath = path.join(DUTY_EVIDENCE_DIRECTORY, path.basename(image.file_path))
+    if (!fs.existsSync(diskPath)) throw dutyEvidenceError(404, "Tệp ảnh minh chứng không còn tồn tại.")
+    res.type(image.mime_type)
+    res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(image.file_name)}`)
+    res.sendFile(diskPath)
+  } catch (error) {
+    res.status(error.status || 500).json({ error: error.message || "Không thể mở ảnh minh chứng." })
+  }
+})
+
 
 /*
 ADD VIOLATION
 */
 router.post(
-"/violation",
-requireLogin,
-requireRole(["co_do"]),
-(req,res)=>{
+  "/violation",
+  requireLogin,
+  requireRole(["co_do"]),
+  (req, res) => {
 
-  const {session_id,rule_id,quantity,note} = req.body
+    const { session_id, rule_id, quantity, note } = req.body
 
-  const redClass = req.session.user?.class_name
+    const redClass = req.session.user?.class_name
 
-  if(!session_id || !rule_id){
-    return res.status(400).json({error:"Missing fields"})
-  }
+    if (!session_id || !rule_id) {
+      return res.status(400).json({ error: "Missing fields" })
+    }
 
-  db.get(
-    `
+    db.get(
+      `
       SELECT id, week_id
       FROM duty_sessions
       WHERE id=?
         AND red_class=?
       LIMIT 1
     `,
-    [session_id, redClass],
-    (err,row)=>{
+      [session_id, redClass],
+      (err, row) => {
 
-      if(err) return res.status(500).json({error:err.message})
-      if(!row) return res.status(404).json({error:"Session not found"})
-
-      isWeekClosed(row.week_id, (err, closed) => {
         if (err) return res.status(500).json({ error: err.message })
-        if (closed) return res.status(403).json({ error: "Week closed" })
+        if (!row) return res.status(404).json({ error: "Session not found" })
 
-        const q = Number(quantity || 1)
-        const n = String(note || "").trim()
+        ensureCoDoViolationPermission(row.week_id, rule_id, null, (permissionErr) => {
+          if (permissionErr) return res.status(permissionErr.status || 500).json({ error: permissionErr.message })
+          const q = Number(quantity || 1)
+          const n = String(note || "").trim()
 
-        ensureSignedSnapshot(session_id, (err) => {
-          if (err) return res.status(500).json({ error: err.message })
+          if (!n) {
+            return res.status(400).json({ error: "Ghi tên học sinh vi phạm hoặc ghi 'Không'" })
+          }
 
-          // Smart merge: same rule_id + same note => increase quantity instead of new row.
-          db.get(
-            `
-              SELECT id, quantity
-              FROM duty_violations
-              WHERE session_id=?
-                AND rule_id=?
-                AND note=?
-              ORDER BY id DESC
+          ensureSignedSnapshot(session_id, (err) => {
+            if (err) return res.status(500).json({ error: err.message })
+
+            // Smart merge: same rule_id + same note => increase quantity instead of new row.
+            db.get(
+              `
+              SELECT v.id, v.quantity, r.name AS rule_name, r.score_delta
+              FROM rules r
+              LEFT JOIN duty_violations v
+                ON v.rule_id = r.id
+               AND v.session_id = ?
+               AND v.note = ?
+               AND COALESCE(v.score_delta_snapshot, r.score_delta) = r.score_delta
+              WHERE r.id = ? AND r.is_active = 1
+              ORDER BY v.id DESC
               LIMIT 1
             `,
-            [session_id, rule_id, n],
-            (err, existing) => {
+              [session_id, n, rule_id],
+              (err, existing) => {
 
-              if (err) return res.status(500).json({ error: err.message })
+                if (err) return res.status(500).json({ error: err.message })
 
-              const finalize = (payload) => {
-                syncSignedStatusAfterChange(session_id, "edit:add_violation", (err) => {
-                  if (err) return res.status(500).json({ error: err.message })
-                  res.json(payload)
-                })
-              }
+                const finalize = (payload) => {
+                  syncSignedStatusAfterChange(session_id, "edit:add_violation", (statusErr, statusResult) => {
+                    if (statusErr) return res.status(500).json({ error: statusErr.message })
+                    recordRevision(session_id, "edit:add_violation", req, { rule_id, rule_name: existing?.rule_name, quantity: q, note: n, merged: Boolean(payload.merged), old_quantity: payload.old_quantity, new_quantity: payload.new_quantity, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus, new_status: statusResult?.nextStatus }, (revisionErr) => {
+                      if (revisionErr) return res.status(500).json({ error: revisionErr.message })
+                      res.json(payload)
+                    })
+                  })
+                }
 
-              if (existing) {
+                if (existing?.id) {
+                  db.run(
+                    `UPDATE duty_violations SET quantity=? WHERE id=?`,
+                    [Number(existing.quantity || 0) + q, existing.id],
+                    (err) => {
+                      if (err) return res.status(500).json({ error: err.message })
+                      finalize({ success: true, merged: true, id: existing.id, old_quantity: Number(existing.quantity || 0), new_quantity: Number(existing.quantity || 0) + q })
+                    },
+                  )
+                  return
+                }
+
                 db.run(
-                  `UPDATE duty_violations SET quantity=? WHERE id=?`,
-                  [Number(existing.quantity || 0) + q, existing.id],
-                  (err) => {
+                  `
+                  INSERT INTO duty_violations
+                  (session_id,rule_id,score_delta_snapshot,quantity,note)
+                  VALUES(?,?,?,?,?)
+                `,
+                  [session_id, rule_id, existing.score_delta, q, n],
+                  function (err) {
                     if (err) return res.status(500).json({ error: err.message })
-                    finalize({ success: true, merged: true, id: existing.id })
+                    finalize({ success: true, merged: false, id: this.lastID })
                   },
                 )
-                return
+
               }
-
-              db.run(
-                `
-                  INSERT INTO duty_violations
-                  (session_id,rule_id,quantity,note)
-                  VALUES(?,?,?,?)
-                `,
-                [session_id, rule_id, q, n],
-                function (err) {
-                  if (err) return res.status(500).json({ error: err.message })
-                  finalize({ success: true, merged: false, id: this.lastID })
-                },
-              )
-
-            }
-          )
+            )
+          })
         })
-      })
 
-    }
-  )
+      }
+    )
 
-})
+  })
 
 
 /*
 DELETE VIOLATION
 */
 router.delete(
-"/violation/:id",
-requireLogin,
-requireRole(["co_do"]),
-(req,res)=>{
+  "/violation/:id",
+  requireLogin,
+  requireRole(["co_do"]),
+  (req, res) => {
 
-  const id = req.params.id
-  const redClass = req.session.user?.class_name
+    const id = req.params.id
+    const redClass = req.session.user?.class_name
 
-  db.get(
-    `
-      SELECT v.id, v.session_id, s.week_id
+    db.get(
+      `
+      SELECT v.id, v.session_id, v.rule_id, v.quantity, v.note, r.name AS rule_name, s.week_id
       FROM duty_violations v
       JOIN duty_sessions s
         ON s.id = v.session_id
+      LEFT JOIN rules r ON r.id = v.rule_id
       WHERE v.id=?
         AND s.red_class=?
       LIMIT 1
     `,
-    [id, redClass],
-    (err,row)=>{
+      [id, redClass],
+      (err, row) => {
 
-      if(err) return res.status(500).json({error:err.message})
-      if(!row) return res.status(404).json({error:"Violation not found"})
-
-      isWeekClosed(row.week_id, (err, closed) => {
         if (err) return res.status(500).json({ error: err.message })
-        if (closed) return res.status(403).json({ error: "Week closed" })
+        if (!row) return res.status(404).json({ error: "Violation not found" })
 
-        ensureSignedSnapshot(row.session_id, (err) => {
-          if (err) return res.status(500).json({ error: err.message })
+        ensureCoDoViolationPermission(row.week_id, row.rule_id, null, (permissionErr) => {
+          if (permissionErr) return res.status(permissionErr.status || 500).json({ error: permissionErr.message })
+          ensureSignedSnapshot(row.session_id, (err) => {
+            if (err) return res.status(500).json({ error: err.message })
 
-          db.run(
-            "DELETE FROM duty_violations WHERE id=?",
-            [id],
-            (err) => {
-              if (err) return res.status(500).json({ error: err.message })
-
-              syncSignedStatusAfterChange(row.session_id, "edit:remove_violation", (err) => {
+            db.run(
+              "DELETE FROM duty_violations WHERE id=?",
+              [id],
+              (err) => {
                 if (err) return res.status(500).json({ error: err.message })
-                res.json({ success: true })
-              })
-            },
-          )
+
+                syncSignedStatusAfterChange(row.session_id, "edit:remove_violation", (statusErr, statusResult) => {
+                  if (statusErr) return res.status(500).json({ error: statusErr.message })
+                  recordRevision(row.session_id, "edit:remove_violation", req, { violation_id: row.id, rule_id: row.rule_id, rule_name: row.rule_name, quantity: row.quantity, note: row.note, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus, new_status: statusResult?.nextStatus }, (revisionErr) => {
+                    if (revisionErr) return res.status(500).json({ error: revisionErr.message })
+                    res.json({ success: true })
+                  })
+                })
+              },
+            )
+          })
         })
-      })
 
-    }
-  )
+      }
+    )
 
-})
+  })
 
 /*
 ADMIN: add violation (no status change)
@@ -1640,29 +3345,85 @@ router.post(
     const n = String(note || "").trim()
 
     db.get(
-      `SELECT id FROM duty_sessions WHERE id=? LIMIT 1`,
+      `SELECT id, week_id FROM duty_sessions WHERE id=? LIMIT 1`,
       [session_id],
       (err, session) => {
         if (err) return res.status(500).json({ error: err.message })
         if (!session) return res.status(404).json({ error: "Session not found" })
 
-        db.run(
-          `
+        ensureWeekUnlocked(session.week_id, (lockErr) => {
+          if (lockErr) return res.status(lockErr.status || 500).json({ error: lockErr.message })
+          ensureSignedSnapshot(session_id, (snapshotErr) => {
+            if (snapshotErr) return res.status(500).json({ error: snapshotErr.message })
+          db.run(
+            `
             INSERT INTO duty_violations
-            (session_id, rule_id, quantity, note)
-            VALUES(?,?,?,?)
+            (session_id, rule_id, score_delta_snapshot, quantity, note)
+            SELECT ?, id, score_delta, ?, ?
+            FROM rules
+            WHERE id=? AND is_active=1
           `,
-          [session_id, rule_id, q, n],
-          function (err) {
-            if (err) return res.status(500).json({ error: err.message })
-            db.run(
-              `INSERT INTO duty_revision_logs (session_id, action, created_at) VALUES(?,?,?)`,
-              [session_id, "edit:add_violation", time.now()],
-              () => {},
-            )
-            res.json({ success: true, id: this.lastID })
-          },
-        )
+            [session_id, q, n, rule_id],
+            function (err) {
+              if (err) return res.status(500).json({ error: err.message })
+              if (!this.changes) return res.status(400).json({ error: "Lỗi vi phạm không còn được sử dụng." })
+              const violationId = this.lastID
+              db.get(`SELECT name FROM rules WHERE id=? LIMIT 1`, [rule_id], (ruleErr, rule) => {
+                if (ruleErr) return res.status(500).json({ error: ruleErr.message })
+                syncSignedStatusAfterChange(session_id, "edit:add_violation", (statusErr, statusResult) => {
+                  if (statusErr) return res.status(500).json({ error: statusErr.message })
+                  db.run(
+                    `INSERT INTO duty_revision_logs (session_id, action, created_at, actor_role, metadata) VALUES(?,?,?, ?, ?::jsonb)`,
+                    [session_id, "edit:add_violation", time.now(), req.session.user?.role || "admin", JSON.stringify({ actor_name: req.session.user?.username || null, violation_id: violationId, rule_id, rule_name: rule?.name, quantity: q, note: n, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus, new_status: statusResult?.nextStatus })],
+                    (revisionErr) => {
+                      if (revisionErr) return res.status(500).json({ error: revisionErr.message })
+                      res.json({ success: true, id: violationId })
+                    },
+                  )
+                })
+              })
+            },
+          )
+          })
+        })
+      },
+    )
+  },
+)
+
+router.put(
+  "/violation/:id",
+  requireLogin,
+  requireRole(["co_do"]),
+  (req, res) => {
+    const id = Number(req.params.id)
+    const ruleId = Number(req.body?.rule_id || 0)
+    const quantity = Number(req.body?.quantity || 0)
+    const note = String(req.body?.note || "").trim()
+    if (!id || !ruleId || !Number.isInteger(quantity) || quantity < 1 || !note) {
+      return res.status(400).json({ error: "Invalid violation" })
+    }
+    const redClass = req.session.user?.class_name
+    db.get(
+      `SELECT v.id, v.session_id, v.rule_id AS old_rule_id, old_rule.name AS old_rule_name, v.quantity AS old_quantity, v.note AS old_note, new_rule.name AS new_rule_name, new_rule.score_delta AS new_rule_score_delta, new_rule.is_active AS new_rule_active, s.week_id FROM duty_violations v JOIN duty_sessions s ON s.id=v.session_id LEFT JOIN rules old_rule ON old_rule.id=v.rule_id LEFT JOIN rules new_rule ON new_rule.id=? WHERE v.id=? AND s.red_class=? LIMIT 1`,
+      [ruleId, id, redClass],
+      (err, row) => {
+        if (err) return res.status(500).json({ error: err.message })
+        if (!row) return res.status(404).json({ error: "Violation not found" })
+        if (!row.new_rule_name || !row.new_rule_active) return res.status(400).json({ error: "Lỗi vi phạm không còn được sử dụng." })
+        ensureCoDoViolationPermission(row.week_id, ruleId, row.old_rule_id, (permissionErr) => {
+          if (permissionErr) return res.status(permissionErr.status || 500).json({ error: permissionErr.message })
+          db.run(`UPDATE duty_violations SET rule_id=?, score_delta_snapshot=?, quantity=?, note=? WHERE id=?`, [ruleId, row.new_rule_score_delta, quantity, note, id], (updateErr) => {
+            if (updateErr) return res.status(500).json({ error: updateErr.message })
+            syncSignedStatusAfterChange(row.session_id, "edit:update_violation", (statusErr, statusResult) => {
+              if (statusErr) return res.status(500).json({ error: statusErr.message })
+              recordRevision(row.session_id, "edit:update_violation", req, { violation_id: id, old_rule_id: row.old_rule_id, old_rule_name: row.old_rule_name, new_rule_id: ruleId, new_rule_name: row.new_rule_name, old_quantity: row.old_quantity, new_quantity: quantity, old_note: row.old_note, new_note: note, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus, new_status: statusResult?.nextStatus }, (revisionErr) => {
+                if (revisionErr) return res.status(500).json({ error: revisionErr.message })
+                res.json({ success: true, id })
+              })
+            })
+          })
+        })
       },
     )
   },
@@ -1683,33 +3444,49 @@ router.put(
 
     db.get(
       `
-        SELECT v.id, v.session_id
+        SELECT v.id, v.session_id, v.rule_id AS old_rule_id, old_rule.name AS old_rule_name, v.quantity AS old_quantity, v.note AS old_note, new_rule.name AS new_rule_name, new_rule.score_delta AS new_rule_score_delta, new_rule.is_active AS new_rule_active, s.week_id
         FROM duty_violations v
+        JOIN duty_sessions s
+          ON s.id = v.session_id
+        LEFT JOIN rules old_rule ON old_rule.id = v.rule_id
+        LEFT JOIN rules new_rule ON new_rule.id = ?
         WHERE v.id=?
         LIMIT 1
       `,
-      [id],
+      [rule_id, id],
       (err, row) => {
         if (err) return res.status(500).json({ error: err.message })
         if (!row) return res.status(404).json({ error: "Violation not found" })
+        if (!row.new_rule_name || !row.new_rule_active) return res.status(400).json({ error: "Lỗi vi phạm không còn được sử dụng." })
 
-        db.run(
-          `
+        ensureWeekUnlocked(row.week_id, (lockErr) => {
+          if (lockErr) return res.status(lockErr.status || 500).json({ error: lockErr.message })
+          ensureSignedSnapshot(row.session_id, (snapshotErr) => {
+            if (snapshotErr) return res.status(500).json({ error: snapshotErr.message })
+          db.run(
+            `
             UPDATE duty_violations
-            SET rule_id=?, quantity=?, note=?
+            SET rule_id=?, score_delta_snapshot=?, quantity=?, note=?
             WHERE id=?
           `,
-          [rule_id, q, n, id],
-          (err) => {
-            if (err) return res.status(500).json({ error: err.message })
-            db.run(
-              `INSERT INTO duty_revision_logs (session_id, action, created_at) VALUES(?,?,?)`,
-              [row.session_id, "edit:update_violation", time.now()],
-              () => {},
-            )
-            res.json({ success: true })
-          },
-        )
+            [rule_id, row.new_rule_score_delta, q, n, id],
+            (err) => {
+              if (err) return res.status(500).json({ error: err.message })
+              syncSignedStatusAfterChange(row.session_id, "edit:update_violation", (statusErr, statusResult) => {
+                if (statusErr) return res.status(500).json({ error: statusErr.message })
+                db.run(
+                  `INSERT INTO duty_revision_logs (session_id, action, created_at, actor_role, metadata) VALUES(?,?,?, ?, ?::jsonb)`,
+                  [row.session_id, "edit:update_violation", time.now(), req.session.user?.role || "admin", JSON.stringify({ actor_name: req.session.user?.username || null, violation_id: id, old_rule_id: row.old_rule_id, old_rule_name: row.old_rule_name, new_rule_id: rule_id, new_rule_name: row.new_rule_name, old_quantity: row.old_quantity, new_quantity: q, old_note: row.old_note, new_note: n, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus, new_status: statusResult?.nextStatus })],
+                  (revisionErr) => {
+                    if (revisionErr) return res.status(500).json({ error: revisionErr.message })
+                    res.json({ success: true })
+                  },
+                )
+              })
+            },
+          )
+          })
+        })
       },
     )
   },
@@ -1726,8 +3503,11 @@ router.delete(
     const id = req.params.id
     db.get(
       `
-        SELECT v.id, v.session_id
+        SELECT v.id, v.session_id, v.rule_id, v.quantity, v.note, r.name AS rule_name, s.week_id
         FROM duty_violations v
+        JOIN duty_sessions s
+          ON s.id = v.session_id
+        LEFT JOIN rules r ON r.id = v.rule_id
         WHERE v.id=?
         LIMIT 1
       `,
@@ -1736,19 +3516,30 @@ router.delete(
         if (err) return res.status(500).json({ error: err.message })
         if (!row) return res.status(404).json({ error: "Violation not found" })
 
-        db.run(
-          `DELETE FROM duty_violations WHERE id=?`,
-          [id],
-          (err) => {
-            if (err) return res.status(500).json({ error: err.message })
-            db.run(
-              `INSERT INTO duty_revision_logs (session_id, action, created_at) VALUES(?,?,?)`,
-              [row.session_id, "edit:remove_violation", time.now()],
-              () => {},
-            )
-            res.json({ success: true })
-          },
-        )
+        ensureWeekUnlocked(row.week_id, (lockErr) => {
+          if (lockErr) return res.status(lockErr.status || 500).json({ error: lockErr.message })
+          ensureSignedSnapshot(row.session_id, (snapshotErr) => {
+            if (snapshotErr) return res.status(500).json({ error: snapshotErr.message })
+          db.run(
+            `DELETE FROM duty_violations WHERE id=?`,
+            [id],
+            (err) => {
+              if (err) return res.status(500).json({ error: err.message })
+              syncSignedStatusAfterChange(row.session_id, "edit:remove_violation", (statusErr, statusResult) => {
+                if (statusErr) return res.status(500).json({ error: statusErr.message })
+                db.run(
+                  `INSERT INTO duty_revision_logs (session_id, action, created_at, actor_role, metadata) VALUES(?,?,?, ?, ?::jsonb)`,
+                  [row.session_id, "edit:remove_violation", time.now(), req.session.user?.role || "admin", JSON.stringify({ actor_name: req.session.user?.username || null, violation_id: id, rule_id: row.rule_id, rule_name: row.rule_name, quantity: row.quantity, note: row.note, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus, new_status: statusResult?.nextStatus })],
+                  (revisionErr) => {
+                    if (revisionErr) return res.status(500).json({ error: revisionErr.message })
+                    res.json({ success: true })
+                  },
+                )
+              })
+            },
+          )
+          })
+        })
       },
     )
   },
@@ -1759,163 +3550,538 @@ router.delete(
 SIGN DUTY
 */
 router.post(
-"/sign",
-requireLogin,
-requireRole(["co_do"]),
-(req,res)=>{
+  "/sign",
+  requireLogin,
+  requireRole(["co_do"]),
+  uploadDutySignaturePhoto,
+  (req, res) => {
+    const { session_id, pin } = req.body
 
-  const {session_id,pin,photo_data} = req.body
+    // The confirmation photo is optional; the PIN is the authorization factor.
+    if (!session_id || !pin) {
+      return res.status(400).json({ error: "Missing fields" })
+    }
 
-  // photo_data is optional (fallback mode) - PIN is the real authorization.
-  if(!session_id || !pin){
-    return res.status(400).json({error:"Missing fields"})
-  }
+    const redClass = req.session.user?.class_name
+    const provided = String(pin || "").trim()
 
-  const redClass = req.session.user?.class_name
-  const provided = String(pin || "").trim()
+    if (!/^\d{6}$/.test(provided)) {
+      return res.status(400).json({ error: "Invalid pin" })
+    }
 
-  if(!/^\d{6}$/.test(provided)){
-    return res.status(400).json({error:"Invalid pin"})
-  }
-
-  db.get(
-    `
-      SELECT *
-      FROM duty_sessions
-      WHERE id=?
-        AND red_class=?
-      LIMIT 1
-    `,
-    [session_id, redClass],
-    (err,session)=>{
-
-      if(err) return res.status(500).json({error:err.message})
-      if(!session) return res.status(404).json({error:"Session not found"})
-
-      const dutyClass = session.duty_class
-      const weekId = session.week_id
-
-      isWeekClosed(weekId, (err, closed) => {
+    db.get(
+      `
+        SELECT s.*,
+          COALESCE((
+            SELECT ${effectiveViolationScoreSql("v", "r")}
+            FROM duty_violations v
+            LEFT JOIN rules r ON r.id = v.rule_id
+            WHERE v.session_id = s.id
+          ), 0) AS violation_score,
+          COALESCE((
+            SELECT points FROM daily_bonus
+            WHERE week_id = s.week_id AND date = s.date AND class_name = s.duty_class
+            LIMIT 1
+          ), 0) AS bonus_points
+        FROM duty_sessions s
+        WHERE s.id=?
+          AND red_class=?
+        LIMIT 1
+      `,
+      [session_id, redClass],
+      (err, session) => {
         if (err) return res.status(500).json({ error: err.message })
-        if (closed) return res.status(403).json({ error: "Week closed" })
+        if (!session) return res.status(404).json({ error: "Session not found" })
 
-      db.get(
-        `
-          SELECT a.pin_bcs
-          FROM classes c
-          LEFT JOIN accounts a
-          ON a.class_id = c.id
-          WHERE c.name=?
-          LIMIT 1
-        `,
-        [dutyClass],
-        (err,row)=>{
+        const dutyClass = session.duty_class
+        const weekId = session.week_id
 
-          if(err) return res.status(500).json({error:err.message})
+        isWeekClosed(weekId, (closedErr, closed) => {
+          if (closedErr) return res.status(500).json({ error: closedErr.message })
+          if (closed) return res.status(403).json({ error: "Week closed" })
 
-          const expected = String(row?.pin_bcs || "").trim()
-
-          if(!expected || expected !== provided){
-            return res.status(403).json({error:"Invalid pin"})
-                      }
-
-          let photoPath = null
-
-          // Optional photo (fallback). If provided, save it; otherwise keep NULL.
-          if (typeof photo_data === "string" && photo_data.trim()) {
-            let base64Data = null
-
-            if (photo_data.startsWith("data:image/jpeg;base64,")) {
-              base64Data = photo_data.replace("data:image/jpeg;base64,", "")
-            } else if (photo_data.startsWith("data:image/png;base64,")) {
-              base64Data = photo_data.replace("data:image/png;base64,", "")
-            } else {
-              return res.status(400).json({ error: "Invalid photo" })
-            }
-
-            let buf
-            try {
-              buf = Buffer.from(base64Data, "base64")
-            } catch {
-              return res.status(400).json({ error: "Invalid photo" })
-            }
-
-            const assetsDir = path.join(__dirname, "../../assets")
-            fs.mkdirSync(assetsDir, { recursive: true })
-
-            const filename = `duty_${session_id}_${Date.now()}_${Math.random()
-              .toString(16)
-              .slice(2)}.jpg`
-
-            const absPath = path.join(assetsDir, filename)
-
-            try{
-              fs.writeFileSync(absPath, buf)
-            }catch(err){
-              return res.status(500).json({error:"Cannot save photo"})
-            }
-
-            photoPath = `/assets/${filename}`
+          let signature
+          try {
+            signature = parseSignatureInput(req)
+          } catch (error) {
+            return res.status(error.status || 400).json({ error: error.message })
           }
 
-          db.run(
-            `
-              INSERT INTO duty_signatures
-              (session_id,photo_path,signed_at)
-              VALUES(?,?,?)
-            `,
-            [session_id, photoPath, time.now()],
-            (err)=>{
-
-              if(err){
-                return res.status(500).json({error:err.message})
-              }
-
-              computeViolationHash(session_id, (err, hash) => {
-                if (err) return res.status(500).json({ error: err.message })
+          const proceedWithSignature = () => {
+                const photoPath = req.file ? `/assets/duty-signatures/${req.file.filename}` : null
+                const method = signatureMethod({ signature, photo: req.file })
 
                 db.run(
                   `
-                    UPDATE duty_sessions
-                    SET status='signed',
-                        signed_at=?,
-                        signed_snapshot_hash=?
-                    WHERE id=?
+                    INSERT INTO duty_signatures
+                    (session_id,photo_path,signature_svg,signature_width,signature_height,confirmation_method,signed_at)
+                    VALUES(?,?,?,?,?,?,?)
                   `,
-                  [time.now(), hash, session_id],
-                  (err) => {
-
-                    if (err) {
-                      return res.status(500).json({ error: err.message })
+                  [session_id, photoPath, signature?.svg || null, signature?.width || null, signature?.height || null, method, time.now()],
+                  function onSignatureInserted(signatureErr) {
+                    if (signatureErr) {
+                      return res.status(500).json({ error: signatureErr.message })
                     }
+                    const signatureId = this.lastID || null
 
-                    db.run(
-                      `
-                        INSERT INTO duty_revision_logs
-                        (session_id,action,created_at)
-                        VALUES(?,?,?)
-                      `,
-                      [session_id, "sign", time.now()],
-                      () => {
-                        res.json({ success: true, photo_path: photoPath })
-                      },
-                    )
+                    computeViolationHash(session_id, (hashErr, hash) => {
+                      if (hashErr) return res.status(500).json({ error: hashErr.message })
 
+                      db.run(
+                        `
+                          UPDATE duty_sessions
+                          SET status='signed',
+                              signed_at=?,
+                              signed_snapshot_hash=?
+                          WHERE id=?
+                        `,
+                        [time.now(), hash, session_id],
+                        (updateErr) => {
+                          if (updateErr) {
+                            return res.status(500).json({ error: updateErr.message })
+                          }
+
+                          db.run(
+                            `
+                              INSERT INTO duty_revision_logs
+                              (session_id,action,created_at,actor_id,actor_role,metadata)
+                              VALUES(?,?,?,?,?,?::jsonb)
+                            `,
+                            [session_id, "sign", time.now(), req.session.user?.class_id || null, req.session.user?.role || null, JSON.stringify({ actor_name: req.session.user?.class_name || null, confirmation_method: method, signature_format: signature ? "svg" : (req.file ? "legacy_photo" : null), signature_id: signatureId, violation_score: Number(session.violation_score || 0), bonus_points: Number(session.bonus_points || 0), total_points: Number(session.violation_score || 0) + Number(session.bonus_points || 0) })],
+                            () => {
+                              res.json({ success: true, signature_id: signatureId, photo_path: photoPath, signature_svg: signature?.svg || null, signature_width: signature?.width || null, signature_height: signature?.height || null, confirmation_method: method, signed_at: time.now() })
+                            },
+                          )
+                        },
+                      )
+                    })
                   },
                 )
-              })
+          }
 
-            }
-          )
+          verifyClassPin(dutyClass, provided)
+            .then(proceedWithSignature)
+            .catch((pinError) => {
+              res.status(pinError.status || 500).json({ error: pinError.message || "Invalid pin" })
+            })
+        })
+      },
+    )
+  },
+)
 
-        }
-      )
-
-      })
+router.get(
+  "/admin/week/:id/violation-statistics",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!Number.isInteger(weekId) || weekId <= 0) return res.status(400).json({ error: "Invalid week" })
+    try {
+      res.json(await loadViolationStatistics(weekId))
+    } catch (error) {
+      res.status(error.status || 500).json({ error: error.message || "Không thể tải thống kê vi phạm" })
     }
-  )
+  },
+)
 
-})
+router.get(
+  "/admin/week/:id/violation-statistics/export",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!Number.isInteger(weekId) || weekId <= 0) return res.status(400).json({ error: "Invalid week" })
+    try {
+      await exportViolationStatisticsWorkbook(res, await loadViolationStatistics(weekId))
+    } catch (error) {
+      if (!res.headersSent) res.status(error.status || 500).json({ error: error.message || "Không thể xuất thống kê vi phạm" })
+    }
+  },
+)
+
+router.get(
+  "/admin/week/:id",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    db.get(`SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId], (err, week) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (!week) return res.status(404).json({ error: "Week not found" })
+
+      aggregateSessions("WHERE s.week_id=?", [weekId], (sessionErr, sessions) => {
+        if (sessionErr) return res.status(500).json({ error: sessionErr.message })
+        withBaseScore((baseErr, baseScore) => {
+          if (baseErr) return res.status(500).json({ error: baseErr.message })
+          res.json({ week, sessions: sessions || [], base_points: baseScore })
+        })
+      })
+    })
+  },
+)
+
+router.get(
+  "/admin/session/:id",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const sessionId = Number(req.params.id)
+    if (!sessionId) return res.status(400).json({ error: "Invalid session" })
+
+    db.get(
+      `
+        SELECT
+          s.*,
+          w.week_number,
+          w.start_date,
+          w.end_date,
+          COALESCE(b.points, 0) as bonus_points,
+          b.min_score as bonus_min_score,
+          b.source as bonus_source,
+          b.periods_json as bonus_periods_json,
+          ds.photo_path as signature_photo_path,
+          ds.signature_svg,
+          ds.signature_width,
+          ds.signature_height,
+          COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
+          ds.signed_at as signature_signed_at
+        FROM duty_sessions s
+        JOIN schedule_weeks w
+          ON w.id = s.week_id
+        LEFT JOIN daily_bonus b
+          ON b.week_id = s.week_id
+         AND b.date = s.date
+         AND b.class_name = s.duty_class
+        ${latestSignatureJoin("ds")}
+        WHERE s.id=?
+        LIMIT 1
+      `,
+      [sessionId],
+      (err, session) => {
+        if (err) return res.status(500).json({ error: err.message })
+        if (!session) return res.status(404).json({ error: "Session not found" })
+
+        db.all(
+          `
+            SELECT v.id, v.rule_id, v.quantity, v.note,
+                   ${exemptedViolationQuantitySql("v")} AS exempted_quantity,
+                   ${effectiveViolationQuantitySql("v")} AS effective_quantity,
+                   r.category, r.name, COALESCE(v.score_delta_snapshot, r.score_delta) AS score_delta
+            FROM duty_violations v
+            LEFT JOIN rules r
+              ON r.id = v.rule_id
+            WHERE v.session_id=?
+            ORDER BY v.id DESC
+          `,
+          [sessionId],
+          (violationErr, violations) => {
+            if (violationErr) return res.status(500).json({ error: violationErr.message })
+
+            db.all(
+              `
+                SELECT id, action, created_at, actor_id, actor_role, metadata
+                FROM duty_revision_logs
+                WHERE session_id=?
+                ORDER BY id DESC
+              `,
+              [sessionId],
+              (revisionErr, revisions) => {
+                if (revisionErr) return res.status(500).json({ error: revisionErr.message })
+
+                db.all(
+                  `
+                    SELECT id, photo_path, signature_svg, signature_width, signature_height,
+                           COALESCE(confirmation_method, CASE WHEN photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = duty_signatures.session_id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
+                           signed_at
+                    FROM duty_signatures
+                    WHERE session_id=?
+                    ORDER BY id DESC
+                  `,
+                  [sessionId],
+                  (signatureErr, signatures) => {
+                    if (signatureErr) return res.status(500).json({ error: signatureErr.message })
+                    res.json({
+                      session,
+                      week: {
+                        id: session.week_id,
+                        week_number: session.week_number,
+                        start_date: session.start_date,
+                        end_date: session.end_date,
+                      },
+                      violations: violations || [],
+                      revisions: revisions || [],
+                      signatures: signatures || [],
+                    })
+                  },
+                )
+              },
+            )
+          },
+        )
+      },
+    )
+  },
+)
+
+router.get(
+  "/admin/week/:id/stats",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    weekSessionCounts(weekId, (err, stats) => {
+      if (err) return res.status(500).json({ error: err.message })
+      res.json(stats)
+    })
+  },
+)
+
+router.get(
+  "/admin/week/:id/summary",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    db.get(`SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId], (err, week) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (!week) return res.status(404).json({ error: "Week not found" })
+
+      isWeekClosed(weekId, (closedErr, closed, closedAt) => {
+        if (closedErr) return res.status(500).json({ error: closedErr.message })
+        if (closed) {
+          return db.all(
+            `
+              SELECT class_name, score, updated_at
+              FROM weekly_scores
+              WHERE week_id=?
+              ORDER BY score DESC, class_name ASC
+            `,
+            [weekId],
+            (scoreErr, scores) => {
+              if (scoreErr) return res.status(500).json({ error: scoreErr.message })
+          syncWeekStatus(weekId, (stateErr, state) => {
+            if (stateErr) return res.status(500).json({ error: stateErr.message })
+            res.json({ week: { ...week, status: state?.status || WEEK_STATUSES.SUMMARIZED }, status: state?.status || WEEK_STATUSES.SUMMARIZED, closed_at: closedAt || null, scores: scores || [] })
+          })
+            },
+          )
+        }
+
+        computeWeekScores(weekId, (scoreErr, scores) => {
+          if (scoreErr) return res.status(500).json({ error: scoreErr.message })
+          syncWeekStatus(weekId, (stateErr, state) => {
+            if (stateErr) return res.status(500).json({ error: stateErr.message })
+            res.json({ week: { ...week, status: state?.status || WEEK_STATUSES.NOT_SUMMARIZED }, status: state?.status || WEEK_STATUSES.NOT_SUMMARIZED, closed_at: null, scores: scores || [] })
+          })
+        })
+      })
+    })
+  },
+)
+
+router.post(
+  "/admin/week/:id/close",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    isWeekClosed(weekId, (err, closed) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (closed) return res.status(409).json({ error: "Week already closed" })
+
+      ensureGradebookUploadsForWeek(weekId, (gradebookErr) => {
+        if (gradebookErr) {
+          return res.status(gradebookErr.status || 500).json({ error: gradebookErr.message })
+        }
+
+        computeWeekScores(weekId, (scoreErr, scores) => {
+          if (scoreErr) return res.status(500).json({ error: scoreErr.message })
+          writeWeeklyScores(weekId, scores || [], (writeErr) => {
+            if (writeErr) return res.status(500).json({ error: writeErr.message })
+            const closedAt = time.now()
+            db.run(
+              `
+                INSERT INTO week_closings (week_id, closed_at)
+                VALUES(?,?)
+                ON CONFLICT(week_id)
+                DO UPDATE SET closed_at=excluded.closed_at
+              `,
+              [weekId, closedAt],
+              (closeErr) => {
+                if (closeErr) return res.status(500).json({ error: closeErr.message })
+                db.run(`UPDATE schedule_weeks SET status=? WHERE id=?`, [WEEK_STATUSES.SUMMARIZED, weekId], (statusErr) => {
+                  if (statusErr) return res.status(500).json({ error: statusErr.message })
+                  res.json({ success: true, week_id: weekId, status: WEEK_STATUSES.SUMMARIZED, closed_at: closedAt })
+                })
+              },
+            )
+          })
+        })
+      })
+    })
+  },
+)
+
+router.post(
+  "/admin/week/:id/reopen",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    db.run(
+      `UPDATE week_closings SET closed_at=NULL WHERE week_id=?`,
+      [weekId],
+      function (err) {
+        if (err) return res.status(500).json({ error: err.message })
+        db.run(`UPDATE schedule_weeks SET status=? WHERE id=?`, [WEEK_STATUSES.LIMITED_EDIT, weekId], (statusErr) => {
+          if (statusErr) return res.status(500).json({ error: statusErr.message })
+          res.json({ success: true, status: WEEK_STATUSES.LIMITED_EDIT, reopened: this.changes })
+        })
+      },
+    )
+  },
+)
+
+router.get(
+  "/admin/week/:id/class/:className/breakdown",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const weekId = Number(req.params.id)
+    const className = String(req.params.className || "").trim().toUpperCase()
+    if (!weekId || !className) return res.status(400).json({ error: "Invalid request" })
+
+    weekBreakdowns(weekId, (err, rows) => {
+      if (err) return res.status(500).json({ error: err.message })
+      const rankedRows = annotateNotesAndRanks(
+        (rows || []).sort((a, b) => Number(b.total_score || 0) - Number(a.total_score || 0)),
+      )
+      const row = rankedRows.find((item) => String(item.class_name || "").toUpperCase() === className)
+      if (!row) return res.status(404).json({ error: "Class not found" })
+
+      db.all(
+        `
+          SELECT
+            s.id,
+            s.date,
+            s.status,
+            COALESCE(b.points, 0) as bonus_points
+          FROM duty_sessions s
+          LEFT JOIN daily_bonus b
+            ON b.week_id = s.week_id
+           AND b.date = s.date
+           AND b.class_name = s.duty_class
+          WHERE s.week_id=?
+            AND s.duty_class=?
+          ORDER BY s.date ASC, s.id ASC
+        `,
+        [weekId, className],
+        (dayErr, days) => {
+          if (dayErr) return res.status(500).json({ error: dayErr.message })
+          db.get(
+            `
+              SELECT
+                (SELECT MIN(min_score) FROM daily_bonus WHERE week_id=? AND class_name=?) AS gradebook_min_score,
+                (SELECT COUNT(*) FROM daily_bonus WHERE week_id=? AND class_name=?) AS gradebook_day_count,
+                (SELECT points FROM weekly_bonus WHERE week_id=? AND class_name=? LIMIT 1) AS weekly_bonus_points,
+                (SELECT reason FROM weekly_bonus WHERE week_id=? AND class_name=? LIMIT 1) AS weekly_bonus_reason,
+                (SELECT setting_value FROM system_settings WHERE setting_key='weekly_bonus_points' LIMIT 1) AS weekly_bonus_cap,
+                (SELECT setting_value FROM system_settings WHERE setting_key='weekly_bonus_score_threshold' LIMIT 1) AS weekly_bonus_threshold
+            `,
+            [weekId, className, weekId, className, weekId, className, weekId, className],
+            (bonusErr, bonusMeta) => {
+              if (bonusErr) return res.status(500).json({ error: bonusErr.message })
+              const breakdown = {
+                ...row,
+                gradebook_min_score:
+                  bonusMeta?.gradebook_min_score == null ? null : Number(bonusMeta.gradebook_min_score),
+                gradebook_day_count: Number(bonusMeta?.gradebook_day_count || 0),
+                weekly_bonus_points:
+                  bonusMeta?.weekly_bonus_points == null ? 0 : Number(bonusMeta.weekly_bonus_points),
+                weekly_bonus_reason: bonusMeta?.weekly_bonus_reason || null,
+                weekly_bonus_cap: Number(bonusMeta?.weekly_bonus_cap || 30),
+                weekly_bonus_threshold: Number(bonusMeta?.weekly_bonus_threshold || 10),
+              }
+              const sessionIds = (days || []).map((day) => Number(day.id)).filter(Boolean)
+              if (!sessionIds.length) {
+                return res.json({ week_id: weekId, class_name: className, breakdown, days: [] })
+              }
+
+              const placeholders = sessionIds.map(() => "?").join(",")
+              db.all(
+                `
+                  SELECT v.session_id, v.id, v.rule_id, v.quantity, v.note,
+                         ${exemptedViolationQuantitySql("v")} AS exempted_quantity,
+                         ${effectiveViolationQuantitySql("v")} AS effective_quantity,
+                         r.category, r.name, COALESCE(v.score_delta_snapshot, r.score_delta) AS score_delta
+                  FROM duty_violations v
+                  LEFT JOIN rules r
+                    ON r.id = v.rule_id
+                  WHERE v.session_id IN (${placeholders})
+                  ORDER BY v.id ASC
+                `,
+                sessionIds,
+                (violationErr, violations) => {
+                  if (violationErr) return res.status(500).json({ error: violationErr.message })
+                  const bySession = new Map()
+                  for (const violation of violations || []) {
+                    const key = Number(violation.session_id)
+                    if (!bySession.has(key)) bySession.set(key, [])
+                    bySession.get(key).push(violation)
+                  }
+                  res.json({
+                    week_id: weekId,
+                    class_name: className,
+                    breakdown,
+                    days: (days || []).map((day) => ({
+                      ...day,
+                      violations: bySession.get(Number(day.id)) || [],
+                    })),
+                  })
+                },
+              )
+            },
+          )
+        },
+      )
+    })
+  },
+)
+
+router.get(
+  "/admin/week/:id/export",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const weekId = Number(req.params.id)
+    if (!weekId) return res.status(400).json({ error: "Invalid week" })
+
+    db.get(`SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`, [weekId], (weekErr, week) => {
+      if (weekErr) return res.status(500).json({ error: weekErr.message })
+      if (!week) return res.status(404).json({ error: "Week not found" })
+
+      weekBreakdowns(weekId, (breakdownErr, rows) => {
+        if (breakdownErr) return res.status(500).json({ error: breakdownErr.message })
+        exportExcelWorkbookForWeek(res, {
+          fileName: `ket_qua_thi_dua_tuan_${week.week_number || weekId}.xlsx`,
+          week,
+          rowsByGrade: periodToRowsByGrade(rows || []),
+        })
+      })
+    })
+  },
+)
 
 /*
 ADMIN: sign a duty session (no PIN), re-auth by admin password
@@ -1946,7 +4112,10 @@ router.post(
           if (!ok) return res.status(403).json({ error: "Invalid password" })
 
           db.get(
-            `SELECT id, week_id, status FROM duty_sessions WHERE id=? LIMIT 1`,
+            `SELECT s.id, s.week_id, s.date, s.duty_class, s.status,
+                    COALESCE((SELECT ${effectiveViolationScoreSql("v", "r")} FROM duty_violations v LEFT JOIN rules r ON r.id = v.rule_id WHERE v.session_id = s.id), 0) AS violation_score,
+                    COALESCE((SELECT points FROM daily_bonus WHERE week_id = s.week_id AND date = s.date AND class_name = s.duty_class LIMIT 1), 0) AS bonus_points
+             FROM duty_sessions s WHERE s.id=? LIMIT 1`,
             [sessionId],
             (err3, session) => {
               if (err3) return res.status(500).json({ error: err3.message })
@@ -1961,10 +4130,10 @@ router.post(
                   db.run(
                     `
                       INSERT INTO duty_signatures
-                      (session_id,photo_path,signed_at)
-                      VALUES(?,?,?)
+                      (session_id,photo_path,confirmation_method,signed_at)
+                      VALUES(?,?,?,?)
                     `,
-                    [sessionId, null, now],
+                    [sessionId, null, "admin_override", now],
                     (err5) => {
                       if (err5) return res.status(500).json({ error: err5.message })
 
@@ -1986,11 +4155,12 @@ router.post(
                             db.run(
                               `
                                 INSERT INTO duty_revision_logs
-                                (session_id,action,created_at)
-                                VALUES(?,?,?)
+                                (session_id,action,created_at,actor_id,actor_role,metadata)
+                                VALUES(?,?,?,?,?,?::jsonb)
                               `,
-                              [sessionId, "sign:admin", now],
-                              () => {
+                              [sessionId, "sign:admin", now, req.session.user?.class_id || null, req.session.user?.role || null, JSON.stringify({ actor_name: req.session.user?.username || null, confirmation_method: "admin_override", signature_format: null, violation_score: Number(session.violation_score || 0), bonus_points: Number(session.bonus_points || 0), total_points: Number(session.violation_score || 0) + Number(session.bonus_points || 0) })],
+                              (revisionErr) => {
+                                if (revisionErr) return res.status(500).json({ error: revisionErr.message })
                                 res.json({ success: true })
                               },
                             )
@@ -2001,918 +4171,13 @@ router.post(
                   )
                 })
               })
-            },
-          )
-        })
-      },
-    )
-  },
-)
-
-/*
-ADMIN: duty sessions by day
-*/
-router.get(
-  "/admin/day",
-  requireLogin,
-  requireRole(["admin"]),
-  (req,res)=>{
-
-    const date = (req.query.date || time.today()).toString()
-
-    aggregateSessions(
-      "WHERE s.date=?",
-      [date],
-      (err,rows)=>{
-        if(err) return res.status(500).json({error:err.message})
-        res.json({date, sessions: rows})
-      }
-    )
-
-  }
-)
-
-/*
-ADMIN: duty sessions by week_id
-*/
-router.get(
-  "/admin/week/:weekId",
-  requireLogin,
-  requireRole(["admin"]),
-  (req,res)=>{
-
-    const weekId = req.params.weekId
-
-    aggregateSessions(
-      "WHERE s.week_id=?",
-      [weekId],
-      (err,rows)=>{
-        if(err) return res.status(500).json({error:err.message})
-        res.json({week_id: Number(weekId), sessions: rows})
-      }
-    )
-
-  }
-)
-
-/*
-ADMIN: weekly trends by grade (for dashboard line chart)
-query: ?grade=10|11|12
-*/
-router.get(
-  "/admin/weekly-trends",
-  requireLogin,
-  requireRole(["admin"]),
-  (req, res) => {
-    const grade = Number(req.query.grade || 10)
-    if (![10, 11, 12].includes(grade)) {
-      return res.status(400).json({ error: "Invalid grade" })
-    }
-
-    db.all(
-      `
-        SELECT id, week_number, start_date, end_date
-        FROM schedule_weeks
-        ORDER BY week_number ASC
-      `,
-      [],
-      (err, weeks) => {
-        if (err) return res.status(500).json({ error: err.message })
-
-        db.all(
-          `
-            SELECT name
-            FROM classes
-            WHERE grade=?
-            ORDER BY name ASC
-          `,
-          [grade],
-          (err2, classes) => {
-            if (err2) return res.status(500).json({ error: err2.message })
-
-            const classNames = classes.map((c) => c.name)
-            if (classNames.length === 0) {
-              return res.json({ weeks, classes: [] })
-            }
-
-            db.all(
-              `
-                SELECT week_id, class_name, score
-                FROM weekly_scores
-                WHERE class_name IN (${classNames.map(() => "?").join(",")})
-              `,
-              classNames,
-              (err3, rows) => {
-                if (err3) return res.status(500).json({ error: err3.message })
-
-                const byClass = new Map()
-                classNames.forEach((n) => byClass.set(n, new Map()))
-                rows.forEach((r) => {
-                  if (!byClass.has(r.class_name)) byClass.set(r.class_name, new Map())
-                  byClass.get(r.class_name).set(r.week_id, Number(r.score || 0))
-                })
-
-                const out = classNames.map((name) => ({
-                  class_name: name,
-                  scores: weeks.map((w) => {
-                    const v = byClass.get(name)?.get(w.id)
-                    return typeof v === "number" ? v : null
-                  }),
-                }))
-
-                res.json({ weeks, classes: out })
-              },
-            )
-          },
-        )
-      },
-    )
-  },
-)
-
-/*
-ADMIN: query sessions (week + optional date + optional duty_class)
-*/
-router.get(
-"/admin/query",
-requireLogin,
-requireRole(["admin"]),
-(req,res)=>{
-
-  const weekId = Number(req.query.week_id)
-  const date = req.query.date ? req.query.date.toString() : null
-  const className = req.query.class_name ? req.query.class_name.toString() : null
-  const grade = req.query.grade ? String(req.query.grade) : null
-
-  if(!weekId){
-    return res.status(400).json({error:"Missing week_id"})
-  }
-
-  const params = [weekId]
-  let where = "WHERE s.week_id=?"
-
-  if(date){
-    where += " AND s.date=?"
-    params.push(date)
-  }
-
-  if(className){
-    where += " AND s.duty_class=?"
-    params.push(className)
-  }
-
-  if(grade){
-    where += " AND s.duty_class LIKE ?"
-    params.push(`${grade}A%`)
-  }
-
-  aggregateSessions(where, params, (err, rows)=>{
-    if(err) return res.status(500).json({error:err.message})
-    res.json({week_id: weekId, date, class_name: className, sessions: rows})
-  })
-
-  }
-)
-
-/*
-ADMIN: duty session detail
-*/
-router.get(
-  "/admin/session/:id",
-  requireLogin,
-  requireRole(["admin"]),
-  (req,res)=>{
-
-    const id = req.params.id
-
-    db.get(
-      `
-        SELECT
-          s.*,
-          COALESCE(b.points, 0) as bonus_points,
-          b.min_score as bonus_min_score,
-          b.all_above_9 as bonus_all_above_9,
-          b.source as bonus_source,
-          b.periods_json as bonus_periods_json,
-          ds.photo_path as signature_photo_path,
-          ds.signed_at as signature_signed_at
-        FROM duty_sessions s
-        LEFT JOIN daily_bonus b
-          ON b.week_id = s.week_id
-         AND b.date = s.date
-         AND b.class_name = s.duty_class
-        ${latestSignatureJoin("ds")}
-        WHERE s.id=?
-        LIMIT 1
-      `,
-      [id],
-      (err,session)=>{
-
-        if(err) return res.status(500).json({error:err.message})
-        if(!session) return res.status(404).json({error:"Session not found"})
-
-        db.all(
-          `
-            SELECT v.id,v.rule_id,v.quantity,v.note,
-                   r.category,r.name,r.score_delta
-            FROM duty_violations v
-            LEFT JOIN rules r
-              ON r.id=v.rule_id
-            WHERE v.session_id=?
-            ORDER BY v.id DESC
-          `,
-          [id],
-          (err,violations)=>{
-
-            if(err) return res.status(500).json({error:err.message})
-
-            db.all(
-              `
-                SELECT id, action, created_at
-                FROM duty_revision_logs
-                WHERE session_id=?
-                ORDER BY id DESC
-              `,
-              [id],
-              (err, revisions)=>{
-
-                if(err) return res.status(500).json({error:err.message})
-
-                db.all(
-                  `
-                    SELECT id, photo_path, signed_at
-                    FROM duty_signatures
-                    WHERE session_id=?
-                    ORDER BY id DESC
-                  `,
-                  [id],
-                  (err, signatures)=>{
-
-                    if(err) return res.status(500).json({error:err.message})
-
-                    res.json({
-                      session: {
-                        ...session,
-                        status_label: dutyStatusLabel(session.status),
-                      },
-                      violations,
-                      revisions: (revisions || []).map((r) => ({
-                        ...r,
-                        action_label: revisionActionLabel(r.action),
-                      })),
-                      signatures
-                    })
-
-                  }
-                )
-
-              }
-            )
-
-          }
-        )
-
-      }
-    )
-
-  }
-)
-
-/*
-ADMIN: close week + compute weekly_scores
-*/
-router.post(
-  "/admin/week/:weekId/close",
-  requireLogin,
-  requireRole(["admin"]),
-  (req,res)=>{
-
-    const weekId = Number(req.params.weekId)
-    if(!weekId) return res.status(400).json({error:"Invalid week"})
-
-    isWeekClosed(weekId, (err, closed)=>{
-      if(err) return res.status(500).json({error:err.message})
-      if(closed) return res.status(409).json({error:"Week already closed"})
-
-      db.all(
-        `
-          SELECT grade, COUNT(*) as upload_count
-          FROM bonus_uploads
-          WHERE week_id=?
-          GROUP BY grade
-        `,
-        [weekId],
-        (err2, rows) => {
-          if (err2) return res.status(500).json({ error: err2.message })
-
-          const required = ["10", "11", "12"]
-          const uploaded = new Set((rows || []).map((r) => String(r.grade)))
-          const missing = required.filter((g) => !uploaded.has(g))
-
-          if (missing.length > 0) {
-            return res.status(400).json({
-              error: `Chưa upload sổ đầu bài cho khối ${missing.join(", ")}`,
             })
-          }
-
-      weekSessionCounts(weekId, (err, counts) => {
-        if (err) return res.status(500).json({ error: err.message })
-
-        computeWeekScores(weekId, (err, rows) => {
-        if (err) return res.status(500).json({ error: err.message })
-
-        writeWeeklyScores(weekId, rows, (err) => {
-          if (err) return res.status(500).json({ error: err.message })
-
-          const closedAt = time.now()
-          db.run(
-            `
-              INSERT INTO week_closings
-              (week_id, closed_at)
-              VALUES(?,?)
-              ON CONFLICT (week_id) DO UPDATE
-              SET closed_at = EXCLUDED.closed_at
-            `,
-            [weekId, closedAt],
-            (err) => {
-              if (err) return res.status(500).json({ error: err.message })
-              res.json({
-                success: true,
-                week_id: weekId,
-                closed_at: closedAt,
-                counts,
-                rows,
-              })
-            },
-          )
         })
       })
-      })
-        },
-      )
-
-    })
-
-  }
-)
-
-/*
-ADMIN: reopen week (unlock editing)
-*/
-router.post(
-  "/admin/week/:weekId/reopen",
-  requireLogin,
-  requireRole(["admin"]),
-  (req, res) => {
-    const weekId = Number(req.params.weekId)
-    if (!weekId) return res.status(400).json({ error: "Invalid week" })
-
-    db.run(
-      "DELETE FROM week_closings WHERE week_id=?",
-      [weekId],
-      function (err) {
-        if (err) return res.status(500).json({ error: err.message })
-        res.json({ success: true, reopened: this.changes })
-      },
-    )
   },
 )
-
 /*
-ADMIN: week summary
-*/
-router.get(
-  "/admin/week/:weekId/summary",
-  requireLogin,
-  requireRole(["admin"]),
-  (req,res)=>{
-
-    const weekId = Number(req.params.weekId)
-    if(!weekId) return res.status(400).json({error:"Invalid week"})
-
-    db.get(
-      `SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`,
-      [weekId],
-      (err, week)=>{
-        if(err) return res.status(500).json({error:err.message})
-        if(!week) return res.status(404).json({error:"Week not found"})
-
-        db.get(
-          `SELECT closed_at FROM week_closings WHERE week_id=? LIMIT 1`,
-          [weekId],
-          (err, closed)=>{
-            if(err) return res.status(500).json({error:err.message})
-
-            if (closed?.closed_at) {
-              db.all(
-                `
-                  SELECT class_name, score, updated_at
-                  FROM weekly_scores
-                  WHERE week_id=?
-                  ORDER BY score DESC
-                `,
-                [weekId],
-                (err, scores)=>{
-                  if(err) return res.status(500).json({error:err.message})
-                  res.json({
-                    week,
-                    closed_at: closed?.closed_at || null,
-                    scores
-                  })
-                }
-              )
-              return
-            }
-
-            computeWeekScores(weekId, (err2, rows) => {
-              if (err2) return res.status(500).json({ error: err2.message })
-              const scores = (rows || []).map((r) => ({
-                class_name: r.class_name,
-                score: r.score,
-                updated_at: null,
-              }))
-              res.json({
-                week,
-                closed_at: null,
-                scores,
-              })
-            })
-
-          }
-        )
-
-      }
-    )
-
-  }
-)
-
-/*
-ADMIN: breakdown for a class in a week (base + bonus + violations)
-*/
-router.get(
-  "/admin/week/:weekId/class/:className/breakdown",
-  requireLogin,
-  requireRole(["admin"]),
-  (req, res) => {
-    const weekId = Number(req.params.weekId)
-    const className = String(req.params.className || "").trim().toUpperCase()
-    if (!weekId || !className) return res.status(400).json({ error: "Invalid request" })
-
-    db.get(
-      `SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`,
-      [weekId],
-      (err, week) => {
-        if (err) return res.status(500).json({ error: err.message })
-        if (!week) return res.status(404).json({ error: "Week not found" })
-
-        weekBreakdowns(weekId, (err, rows) => {
-          if (err) return res.status(500).json({ error: err.message })
-          const row = (rows || []).find((r) => String(r.class_name).toUpperCase() === className)
-          if (!row) return res.status(404).json({ error: "Class not found" })
-          db.all(
-            `
-              SELECT
-                s.id,
-                s.date,
-                s.red_class,
-                s.status,
-                COALESCE(b.points, 0) as bonus_points,
-                b.min_score,
-                b.all_above_9,
-                b.source,
-                b.periods_json
-              FROM duty_sessions s
-              LEFT JOIN daily_bonus b
-                ON b.week_id = s.week_id
-               AND b.date = s.date
-               AND b.class_name = s.duty_class
-              WHERE s.week_id=?
-                AND s.duty_class=?
-              ORDER BY s.date ASC
-            `,
-            [weekId, className],
-            (err2, sessions) => {
-              if (err2) return res.status(500).json({ error: err2.message })
-
-              db.all(
-                `
-                  SELECT
-                    s.date,
-                    r.name,
-                    r.category,
-                    r.score_delta,
-                    v.quantity,
-                    v.note
-                  FROM duty_violations v
-                  JOIN duty_sessions s
-                    ON s.id = v.session_id
-                  LEFT JOIN rules r
-                    ON r.id = v.rule_id
-                  WHERE s.week_id=?
-                    AND s.duty_class=?
-                  ORDER BY s.date ASC, v.id ASC
-                `,
-                [weekId, className],
-                (err3, vioRows) => {
-                  if (err3) return res.status(500).json({ error: err3.message })
-
-                  db.get(
-                    `
-                      SELECT points, reason
-                      FROM weekly_bonus
-                      WHERE week_id=? AND class_name=?
-                      LIMIT 1
-                    `,
-                    [weekId, className],
-                    (err4, weeklyBonus) => {
-                      if (err4) return res.status(500).json({ error: err4.message })
-
-                      const byDate = new Map()
-                      ;(sessions || []).forEach((s) => {
-                        let periods = []
-                        try {
-                          periods = JSON.parse(String(s.periods_json || "[]"))
-                        } catch {}
-                        byDate.set(s.date, {
-                          date: s.date,
-                          red_class: s.red_class,
-                          status: s.status,
-                          bonus_points: Number(s.bonus_points || 0),
-                          min_score: s.min_score,
-                          all_above_9: s.all_above_9,
-                          source: s.source || null,
-                          periods,
-                          violations: [],
-                        })
-                      })
-                      ;(vioRows || []).forEach((v) => {
-                        const item = byDate.get(v.date) || {
-                          date: v.date,
-                          red_class: null,
-                          status: null,
-                          bonus_points: 0,
-                          min_score: null,
-                          all_above_9: null,
-                          source: null,
-                          periods: [],
-                          violations: [],
-                        }
-                        item.violations.push({
-                          name: v.name,
-                          category: v.category,
-                          score_delta: v.score_delta,
-                          quantity: v.quantity,
-                          note: v.note,
-                        })
-                        byDate.set(v.date, item)
-                      })
-
-                      const days = Array.from(byDate.values()).sort((a, b) =>
-                        String(a.date).localeCompare(String(b.date)),
-                      )
-
-                      res.json({
-                        week,
-                        base_points: BASE_WEEK_POINTS,
-                        breakdown: row,
-                        days,
-                        weekly_bonus: weeklyBonus || null,
-                      })
-                    },
-                  )
-                },
-              )
-            },
-          )
-        })
-      },
-    )
-  },
-)
-
-/*
-ADMIN: export weekly ranking to Excel workbook (3 sheets: grades 10/11/12)
-*/
-router.get(
-  "/admin/week/:weekId/export",
-  requireLogin,
-  requireRole(["admin"]),
-  (req, res) => {
-    const weekId = Number(req.params.weekId)
-    if (!weekId) return res.status(400).json({ error: "Invalid week" })
-
-    db.get(
-      `SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`,
-      [weekId],
-      (err, week) => {
-        if (err) return res.status(500).json({ error: err.message })
-        if (!week) return res.status(404).json({ error: "Week not found" })
-
-        weekBreakdowns(weekId, (err, rows) => {
-          if (err) return res.status(500).json({ error: err.message })
-
-          const byGrade = { 10: [], 11: [], 12: [] }
-          ;(rows || []).forEach((r) => {
-            const g = Number(r.grade)
-            if (g === 10 || g === 11 || g === 12) byGrade[g].push(r)
-          })
-
-          function formatDDMM(iso) {
-            if (!iso) return ""
-            const parts = String(iso).split("-")
-            if (parts.length !== 3) return ""
-            return `${parts[2]}/${parts[1]}`
-          }
-
-          function assignCompetitionRanks(list) {
-            let prevScore = null
-            let prevRank = 0
-            return list.map((r, idx) => {
-              const s = Number(r.total_score || 0)
-              let rank
-              if (prevScore != null && s === prevScore) rank = prevRank
-              else rank = idx + 1
-              prevScore = s
-              prevRank = rank
-              return { ...r, rank }
-            })
-          }
-
-          function annotateNotes(list) {
-            const rankCounts = new Map()
-            list.forEach((r) => {
-              const rk = Number(r.rank || 0)
-              if (!rk) return
-              rankCounts.set(rk, (rankCounts.get(rk) || 0) + 1)
-            })
-
-            const lastRank = list.reduce(
-              (m, r) => Math.max(m, Number(r.rank || 0)),
-              0,
-            )
-
-            function label(base, rk) {
-              const c = rankCounts.get(rk) || 0
-              if (c > 1) return `ĐỒNG ${base}`
-              return base
-            }
-
-            return list.map((r) => {
-              const rk = Number(r.rank || 0)
-              let note = ""
-              if (rk === 1) note = label("HẠNG NHẤT", rk)
-              else if (rk === 2) note = label("HẠNG NHÌ", rk)
-              else if (rk === 3) note = label("HẠNG BA", rk)
-              else if (rk === lastRank) note = label("HẠNG CHÓT", rk)
-              return { ...r, note }
-            })
-          }
-
-          const workbook = new ExcelJS.Workbook()
-
-          function parseClass(name) {
-            const g = parseInt(String(name || ""), 10) || 0
-            const aPos = String(name || "").indexOf("A")
-            const num =
-              aPos >= 0 ? parseInt(String(name || "").slice(aPos + 1), 10) || 0 : 0
-            return { g, num, name: String(name || "") }
-          }
-
-          ;([10, 11, 12]).forEach((g) => {
-            const list0 = (byGrade[g] || []).slice()
-
-            // Rankings/notes are based on score, but the sheet rows are ordered by class name.
-            const rankedByScore = annotateNotes(
-              assignCompetitionRanks(
-                list0.slice().sort((a, b) => Number(b.total_score) - Number(a.total_score)),
-              ),
-            )
-
-            const rankMap = new Map()
-            const noteMap = new Map()
-            rankedByScore.forEach((r) => {
-              rankMap.set(String(r.class_name), Number(r.rank || 0))
-              noteMap.set(String(r.class_name), String(r.note || ""))
-            })
-
-            const ordered = list0.slice().sort((a, b) => {
-              const aa = parseClass(a.class_name)
-              const bb = parseClass(b.class_name)
-              if (aa.g !== bb.g) return aa.g - bb.g
-              if (aa.num !== bb.num) return aa.num - bb.num
-              return aa.name.localeCompare(bb.name)
-            })
-
-            const ws = workbook.addWorksheet(`Khoi ${g}`)
-
-            const baseFont = { name: "Times New Roman", size: 12 }
-
-            ws.columns = [
-              { header: "Lớp", key: "class_name", width: 10 },
-              { header: "Điểm cộng", key: "plus_points", width: 14 },
-              { header: "Điểm trừ", key: "minus_points", width: 14 },
-              { header: "Tổng điểm", key: "total_score", width: 14 },
-              { header: "Xếp hạng", key: "rank", width: 10 },
-              { header: "Ghi chú", key: "note", width: 20 },
-            ]
-
-            const title = `KẾT QUẢ THI ĐUA CỜ ĐỎ KHỐI ${g}`
-            const line2 = `Tuần ${week.week_number}: Từ ngày ${formatDDMM(
-              week.start_date,
-            )} đến ngày ${formatDDMM(week.end_date)}`
-
-            ws.mergeCells("A1:F2")
-            ws.getCell("A1").value = title
-            ws.getCell("A1").font = { ...baseFont, bold: true }
-            ws.getCell("A1").alignment = { horizontal: "center", vertical: "middle" }
-            ws.getCell("A1").fill = {
-              type: "pattern",
-              pattern: "solid",
-              fgColor: { argb: "FFFFA500" },
-            }
-
-            ws.mergeCells("A3:F3")
-            ws.getCell("A3").value = line2
-            ws.getCell("A3").font = { ...baseFont, bold: true }
-            ws.getCell("A3").alignment = { horizontal: "center", vertical: "middle" }
-            ws.getCell("A3").fill = {
-              type: "pattern",
-              pattern: "solid",
-              fgColor: { argb: "FF91D14E" },
-            }
-
-            // Header row at 4
-            const headerRow = ws.getRow(4)
-            headerRow.values = ["Lớp", "Điểm cộng", "Điểm trừ", "Tổng điểm", "Xếp hạng", "Ghi chú"]
-            headerRow.font = { ...baseFont, bold: true }
-            headerRow.alignment = { horizontal: "center", vertical: "middle" }
-            headerRow.height = 18
-
-            // Data rows from row 5
-            let rowIndex = 5
-            ordered.forEach((r) => {
-              const cls = String(r.class_name)
-              const row = ws.getRow(rowIndex++)
-              row.getCell(1).value = cls
-              row.getCell(2).value = Number(r.plus_points || 0)
-              row.getCell(3).value = Number(r.minus_points || 0)
-              row.getCell(4).value = Number(r.total_score || 0)
-              row.getCell(5).value = Number(rankMap.get(cls) || 0)
-              const note = String(noteMap.get(cls) || "")
-              row.getCell(6).value = note
-              if (note) row.getCell(6).font = { ...baseFont, bold: true }
-              const noteUpper = note.toUpperCase()
-              let fill = null
-              if (noteUpper.includes("HẠNG NHẤT")) {
-                fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFF0000" } }
-              } else if (noteUpper.includes("HẠNG NHÌ")) {
-                fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0170C1" } }
-              } else if (noteUpper.includes("HẠNG BA")) {
-                fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FF0FAFED" } }
-              } else if (noteUpper.includes("HẠNG CHÓT")) {
-                fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFFFFF00" } }
-              }
-              if (fill) {
-                for (let c = 1; c <= 6; c += 1) {
-                  const cell = row.getCell(c)
-                  cell.fill = fill
-                  cell.font = { ...baseFont, bold: true }
-                }
-              }
-              row.height = 16
-            })
-
-            // Default styling: Times New Roman 12, centered, with light borders.
-            ws.eachRow({ includeEmpty: false }, (row) => {
-              row.eachCell((cell) => {
-                if (!cell.font) cell.font = { ...baseFont }
-                if (!cell.alignment)
-                  cell.alignment = { horizontal: "center", vertical: "middle", wrapText: true }
-                cell.border = {
-                  top: { style: "thin", color: { argb: "FF000000" } },
-                  left: { style: "thin", color: { argb: "FF000000" } },
-                  bottom: { style: "thin", color: { argb: "FF000000" } },
-                  right: { style: "thin", color: { argb: "FF000000" } },
-                }
-              })
-            })
-          })
-
-          workbook.xlsx
-            .writeBuffer()
-            .then((buf) => {
-              res.setHeader(
-                "Content-Type",
-                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-              )
-              res.setHeader(
-                "Content-Disposition",
-                `attachment; filename="ket_qua_thi_dua_tuan_${week.week_number}.xlsx"`,
-              )
-              res.send(Buffer.from(buf))
-            })
-            .catch((err) => {
-              res.status(500).json({ error: err?.message || "Export failed" })
-            })
-        })
-      },
-    )
-  },
-)
-
-/*
-ADMIN: week stats (draft/signed counts)
-*/
-router.get(
-  "/admin/week/:weekId/stats",
-  requireLogin,
-  requireRole(["admin"]),
-  (req, res) => {
-    const weekId = Number(req.params.weekId)
-    if (!weekId) return res.status(400).json({ error: "Invalid week" })
-
-    weekSessionCounts(weekId, (err, counts) => {
-      if (err) return res.status(500).json({ error: err.message })
-
-      isWeekClosed(weekId, (err, closed, closedAt) => {
-        if (err) return res.status(500).json({ error: err.message })
-        res.json({
-          week_id: weekId,
-          closed,
-          closed_at: closedAt,
-          ...counts,
-        })
-      })
-    })
-  },
-)
-
-function periodToRowsByGrade(rows) {
-  const byGrade = { 10: [], 11: [], 12: [] }
-  ;(rows || []).forEach((r) => {
-    const g = Number(r.grade)
-    if (g === 10 || g === 11 || g === 12) byGrade[g].push(r)
-  })
-  ;([10, 11, 12]).forEach((g) => {
-    const sorted = (byGrade[g] || []).slice().sort((a, b) => {
-      const ds = Number(b.total_score) - Number(a.total_score)
-      if (ds !== 0) return ds
-      const aa = parseClassNatural(a.class_name)
-      const bb = parseClassNatural(b.class_name)
-      if (aa.num !== bb.num) return aa.num - bb.num
-      return aa.name.localeCompare(bb.name)
-    })
-    byGrade[g] = annotateNotesAndRanks(sorted)
-  })
-  return byGrade
-}
-
-function writePeriodScores(scoreTable, keyField, key, rowsByGrade, cb) {
-  const now = time.now()
-  db.serialize(() => {
-    db.run(`DELETE FROM ${scoreTable} WHERE ${keyField}=?`, [key])
-    const stmt = db.prepare(
-      `
-        INSERT INTO ${scoreTable}
-        (${keyField}, class_name, grade, plus_points, minus_points, total_score, rank, note, updated_at)
-        VALUES(?,?,?,?,?,?,?,?,?)
-      `,
-    )
-    ;([10, 11, 12]).forEach((g) => {
-      ;(rowsByGrade[g] || []).forEach((r) => {
-        stmt.run([
-          key,
-          r.class_name,
-          Number(r.grade || g),
-          Number(r.plus_points || 0),
-          Number(r.minus_points || 0),
-          Number(r.total_score || 0),
-          Number(r.rank || 0),
-          String(r.note || ""),
-          now,
-        ])
-      })
-    })
-    stmt.finalize((err) => cb(err))
-  })
-}
-
-function loadPeriodScores(scoreTable, keyField, key, cb) {
-  db.all(
-    `
-      SELECT class_name, grade, plus_points, minus_points, total_score, rank, note, updated_at
-      FROM ${scoreTable}
-      WHERE ${keyField}=?
-      ORDER BY grade ASC, rank ASC, class_name ASC
-    `,
-    [key],
-    cb,
-  )
-}
-
-/*
-ADMIN: list months (saved)
+ADMIN: month preview/adjust/close/reopen/summary/breakdown/export
 */
 router.get(
   "/admin/month/list",
@@ -2921,120 +4186,109 @@ router.get(
   (req, res) => {
     db.all(
       `
-        SELECT month_key, week_ids, closed_at, updated_at
-        FROM month_summaries
-        ORDER BY month_key DESC
+        SELECT
+          m.id,
+          m.semester_id,
+          m.month_number,
+          m.month_key,
+          m.name,
+          s.name as semester_name,
+          s.semester_number,
+          y.name as school_year_name,
+          ms.closed_at,
+          ms.updated_at,
+          COALESCE(
+            json_agg(w.id ORDER BY w.week_number ASC, w.start_date ASC, w.id ASC)
+              FILTER (WHERE w.id IS NOT NULL),
+            '[]'
+          )::text as week_ids
+        FROM months m
+        JOIN semesters s
+          ON s.id = m.semester_id
+        JOIN school_years y
+          ON y.id = s.school_year_id
+        LEFT JOIN schedule_weeks w
+          ON w.month_id = m.id
+        LEFT JOIN month_summaries ms
+          ON ms.month_key = m.month_key
+        GROUP BY
+          m.id,
+          m.semester_id,
+          m.month_number,
+          m.month_key,
+          m.name,
+          s.name,
+          s.semester_number,
+          y.name,
+          ms.closed_at,
+          ms.updated_at
+        ORDER BY ${monthOrderSql("m")} ASC, m.id ASC
       `,
       [],
       (err, rows) => {
         if (err) return res.status(500).json({ error: err.message })
-        const out = (rows || []).map((r) => ({
-          month_key: r.month_key,
-          week_ids: parseJsonList(r.week_ids),
-          closed_at: r.closed_at || null,
-          updated_at: r.updated_at || null,
-        }))
-        res.json({ months: out })
+        res.json({
+          months: (rows || []).map((row) => ({
+            ...row,
+            week_ids: parseJsonList(row.week_ids),
+            closed_at: row.closed_at || null,
+          })),
+        })
       },
     )
   },
 )
 
-/*
-ADMIN: save month (link weeks)
-body: { month_key, week_ids }
-*/
-router.post(
-  "/admin/month/save",
-  requireLogin,
-  requireRole(["admin"]),
-  (req, res) => {
-    const monthKey = normalizeMonthKey(req.body.month_key)
-    const weekIds = parseWeekIds(req.body.week_ids)
-    if (!monthKey) return res.status(400).json({ error: "Invalid month_key" })
-    if (!weekIds.length) return res.status(400).json({ error: "Missing week_ids" })
-
-    isPeriodClosed("month_summaries", "month_key", monthKey, (err, closed) => {
-      if (err) return res.status(500).json({ error: err.message })
-      if (closed) return res.status(409).json({ error: "Month closed" })
-      upsertPeriodSummary("month_summaries", "month_key", monthKey, weekIds, null, (err2) => {
-        if (err2) return res.status(500).json({ error: err2.message })
-        res.json({ success: true, month_key: monthKey, week_ids: weekIds })
-      })
-    })
-  },
-)
-
-/*
-ADMIN: month preview (compute without locking)
-body: { month_key: 'MM/YYYY' or 'YYYY-MM', week_ids: number[] }
-*/
 router.post(
   "/admin/month/preview",
   requireLogin,
   requireRole(["admin"]),
   (req, res) => {
     const monthKey = normalizeMonthKey(req.body.month_key)
-    const weekIds = parseWeekIds(req.body.week_ids)
     if (!monthKey) return res.status(400).json({ error: "Invalid month_key" })
 
     isPeriodClosed("month_summaries", "month_key", monthKey, (err, closed, closedAt) => {
       if (err) return res.status(500).json({ error: err.message })
-
-      // If locked, serve stored snapshot.
       if (closed) {
-        loadPeriodScores("month_scores", "month_key", monthKey, (err, scores) => {
-          if (err) return res.status(500).json({ error: err.message })
-          const byGrade = { 10: [], 11: [], 12: [] }
-          ;(scores || []).forEach((r) => {
-            const g = Number(r.grade)
-            if (g === 10 || g === 11 || g === 12) byGrade[g].push(r)
-          })
+        return loadPeriodScores("month_scores", "month_key", monthKey, (scoreErr, scores) => {
+          if (scoreErr) return res.status(500).json({ error: scoreErr.message })
           res.json({
             month_key: monthKey,
-            week_ids: weekIds,
+            week_ids: [],
             closed_at: closedAt,
-            scores_by_grade: byGrade,
+            scores_by_grade: periodToRowsByGrade(scores || []),
           })
         })
-        return
       }
 
-      const ensureWeeks = (ids) => {
-        if (!ids.length) return res.status(400).json({ error: "Missing week_ids" })
-        // Persist selection (unlocked) so detail/export can reuse it.
-        upsertPeriodSummary("month_summaries", "month_key", monthKey, ids, null, (err2) => {
-          if (err2) return res.status(500).json({ error: err2.message })
+      loadWeekIdsForMonthKey(monthKey, (weekErr, weekIds) => {
+        if (weekErr) return res.status(500).json({ error: weekErr.message })
+        if (!weekIds.length) return res.status(400).json({ error: "No weeks in month" })
 
-          loadAdjustments("month_adjustments", "month_key", monthKey, (err3, adjMap) => {
-            if (err3) return res.status(500).json({ error: err3.message })
-            computePeriodFromWeeks(ids, adjMap, (err4, rawRows) => {
-              if (err4) return res.status(500).json({ error: err4.message })
+        const now = time.now()
+        upsertPeriodSummary("month_summaries", "month_key", monthKey, weekIds, null, (summaryErr) => {
+          if (summaryErr) return res.status(500).json({ error: summaryErr.message })
+
+          loadAdjustments("month_adjustments", "month_key", monthKey, (adjErr, adjMap) => {
+            if (adjErr) return res.status(500).json({ error: adjErr.message })
+            computePeriodFromWeeks(weekIds, adjMap, (computeErr, rawRows) => {
+              if (computeErr) return res.status(500).json({ error: computeErr.message })
               const rows = toMonthRows(rawRows)
               res.json({
                 month_key: monthKey,
-                week_ids: ids,
+                week_ids: weekIds,
                 closed_at: null,
+                updated_at: now,
                 scores_by_grade: periodToRowsByGrade(rows),
               })
             })
           })
         })
-      }
-
-      if (weekIds.length) return ensureWeeks(weekIds)
-
-      loadPeriodSummary("month_summaries", "month_key", monthKey, (err2, meta) => {
-        if (err2) return res.status(500).json({ error: err2.message })
-        return ensureWeeks(meta?.week_ids || [])
       })
     })
   },
 )
 
-/*
-ADMIN: save month adjustment (not tied to any week)
-*/
 router.post(
   "/admin/month/adjustment",
   requireLogin,
@@ -3055,11 +4309,11 @@ router.post(
         "month_key",
         monthKey,
         className,
-        plusPoints,
-        minusPoints,
+        Number.isFinite(plusPoints) ? plusPoints : 0,
+        Number.isFinite(minusPoints) ? minusPoints : 0,
         reason,
-        (err) => {
-          if (err) return res.status(500).json({ error: err.message })
+        (adjustErr) => {
+          if (adjustErr) return res.status(500).json({ error: adjustErr.message })
           res.json({ success: true })
         },
       )
@@ -3067,11 +4321,26 @@ router.post(
   },
 )
 
-/*
-ADMIN: upload month adjustments from Excel
-body: { month_key, file_data(base64), file_name? }
-Excel format: from row 3, col A = class_name, col B = delta points (+/-)
-*/
+router.delete(
+  "/admin/month/adjustment",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const monthKey = normalizeMonthKey(req.body.month_key || req.query.month_key)
+    const className = String(req.body.class_name || req.query.class_name || "").trim().toUpperCase()
+    if (!monthKey || !className) return res.status(400).json({ error: "Missing fields" })
+
+    isPeriodClosed("month_summaries", "month_key", monthKey, (err, closed) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (closed) return res.status(403).json({ error: "Month closed" })
+      deleteAdjustment("month_adjustments", "month_key", monthKey, className, (deleteErr, deleted) => {
+        if (deleteErr) return res.status(500).json({ error: deleteErr.message })
+        res.json({ success: true, deleted })
+      })
+    })
+  },
+)
+
 router.post(
   "/admin/month/adjustment/upload",
   requireLogin,
@@ -3086,40 +4355,32 @@ router.post(
       if (err) return res.status(500).json({ error: err.message })
       if (closed) return res.status(403).json({ error: "Month closed" })
 
-      let buf
+      let workbook
       try {
-        buf = Buffer.from(fileData, "base64")
-      } catch {
-        return res.status(400).json({ error: "Invalid file_data" })
+        workbook = xlsx.read(Buffer.from(fileData, "base64"), { type: "buffer" })
+      } catch (readErr) {
+        return res.status(400).json({ error: readErr?.message || "Cannot read Excel file" })
       }
 
-      let wb
-      try {
-        wb = xlsx.read(buf, { type: "buffer" })
-      } catch (e) {
-        return res.status(400).json({ error: e?.message || "Cannot read Excel file" })
-      }
-
-      const firstSheetName = wb.SheetNames?.[0]
+      const firstSheetName = workbook.SheetNames?.[0]
       if (!firstSheetName) return res.status(400).json({ error: "Excel has no sheet" })
-      const ws = wb.Sheets[firstSheetName]
+      const ws = workbook.Sheets[firstSheetName]
       if (!ws || !ws["!ref"]) return res.status(400).json({ error: "Excel sheet is empty" })
 
       const range = xlsx.utils.decode_range(ws["!ref"])
       const rows = []
-      for (let R = 2; R <= range.e.r; R += 1) {
-        const classCell = ws[xlsx.utils.encode_cell({ c: 0, r: R })]
-        const deltaCell = ws[xlsx.utils.encode_cell({ c: 1, r: R })]
-
+      for (let rowIndex = 2; rowIndex <= range.e.r; rowIndex += 1) {
+        const classCell = ws[xlsx.utils.encode_cell({ c: 0, r: rowIndex })]
+        const deltaCell = ws[xlsx.utils.encode_cell({ c: 1, r: rowIndex })]
+        const reasonCell = ws[xlsx.utils.encode_cell({ c: 2, r: rowIndex })]
         const className = String(classCell?.v || "").trim().toUpperCase()
-        if (!className) continue
         const delta = Number(deltaCell?.v || 0)
-        if (!Number.isFinite(delta)) continue
-
+        if (!className || !Number.isFinite(delta)) continue
         rows.push({
           class_name: className,
           plus_points: delta > 0 ? delta : 0,
           minus_points: delta < 0 ? -delta : 0,
+          reason: String(reasonCell?.v || `Nhập từ Excel: ${fileName}`).trim(),
         })
       }
 
@@ -3127,56 +4388,71 @@ router.post(
         return res.status(400).json({ error: "No valid data rows from row 3 (A=class, B=points)" })
       }
 
-      const now = time.now()
-      db.serialize(() => {
-        db.run("BEGIN", (errBegin) => {
-          if (errBegin) return res.status(500).json({ error: errBegin.message })
-
-          const stmt = db.prepare(
-            `
-              INSERT INTO month_adjustments
-              (month_key, class_name, plus_points, minus_points, reason, created_at, updated_at)
-              VALUES(?,?,?,?,?,?,?)
-              ON CONFLICT(month_key, class_name)
-              DO UPDATE SET
-                plus_points=excluded.plus_points,
-                minus_points=excluded.minus_points,
-                reason=excluded.reason,
-                updated_at=excluded.updated_at
-            `,
-          )
-
-          rows.forEach((r) => {
-            stmt.run([
-              monthKey,
-              r.class_name,
-              r.plus_points,
-              r.minus_points,
-              `Nhập từ Excel: ${fileName}`,
-              now,
-              now,
-            ])
-          })
-
-          stmt.finalize((errStmt) => {
-            if (errStmt) {
-              return db.run("ROLLBACK", () => res.status(500).json({ error: errStmt.message }))
+      ; (async () => {
+        try {
+          const now = time.now()
+          await db.withTransaction(async () => {
+            for (const row of rows) {
+              await db.run(
+                `
+                  INSERT INTO month_adjustments
+                  (month_key, class_name, plus_points, minus_points, reason, created_at, updated_at)
+                  VALUES(?,?,?,?,?,?,?)
+                  ON CONFLICT(month_key, class_name)
+                  DO UPDATE SET
+                    plus_points=excluded.plus_points,
+                    minus_points=excluded.minus_points,
+                    reason=excluded.reason,
+                    updated_at=excluded.updated_at
+                `,
+                [
+                  monthKey,
+                  row.class_name,
+                  row.plus_points,
+                  row.minus_points,
+                  row.reason,
+                  now,
+                  now,
+                ],
+              )
             }
-            db.run("COMMIT", (errCommit) => {
-              if (errCommit) return res.status(500).json({ error: errCommit.message })
-              res.json({ success: true, imported: rows.length })
-            })
           })
-        })
-      })
+          res.json({ success: true, imported: rows.length })
+        } catch (importErr) {
+          res.status(500).json({ error: importErr.message })
+        }
+      })()
     })
   },
 )
 
-/*
-ADMIN: close month (lock + store snapshot scores)
-body: { month_key, week_ids }
-*/
+router.get(
+  "/admin/month/adjustment/template",
+  requireLogin,
+  requireRole(["admin"]),
+  async (req, res) => {
+    try {
+      const workbook = new ExcelJS.Workbook()
+      const ws = workbook.addWorksheet("Month Adjustments")
+      ws.columns = [
+        { header: "Lớp", key: "class_name", width: 18 },
+        { header: "Điểm cộng/trừ", key: "delta", width: 18 },
+        { header: "Lý do", key: "reason", width: 36 },
+      ]
+      ws.addRow({ class_name: "10A1", delta: 10, reason: "Điểm cộng phong trào tháng" })
+      ws.addRow({ class_name: "11A1", delta: -5, reason: "Điểm trừ vi phạm cấp tháng" })
+      ws.getRow(1).font = { bold: true }
+
+      const buffer = await workbook.xlsx.writeBuffer()
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+      res.setHeader("Content-Disposition", 'attachment; filename="template_month_adjustments.xlsx"')
+      res.send(Buffer.from(buffer))
+    } catch (err) {
+      res.status(500).json({ error: err?.message || "Cannot create template" })
+    }
+  },
+)
+
 router.post(
   "/admin/month/close",
   requireLogin,
@@ -3192,31 +4468,40 @@ router.post(
 
       const ensureWeeks = (ids) => {
         if (!ids.length) return res.status(400).json({ error: "Missing week_ids" })
-        loadAdjustments("month_adjustments", "month_key", monthKey, (err2, adjMap) => {
-          if (err2) return res.status(500).json({ error: err2.message })
-          computePeriodFromWeeks(ids, adjMap, (err3, rawRows) => {
-            if (err3) return res.status(500).json({ error: err3.message })
-            const rows = toMonthRows(rawRows)
-            const rowsByGrade = periodToRowsByGrade(rows)
-            writePeriodScores("month_scores", "month_key", monthKey, rowsByGrade, (err4) => {
-              if (err4) return res.status(500).json({ error: err4.message })
-              const closedAt = time.now()
-              upsertPeriodSummary(
-                "month_summaries",
-                "month_key",
-                monthKey,
-                ids,
-                closedAt,
-                (err5) => {
-                  if (err5) return res.status(500).json({ error: err5.message })
-                  res.json({
-                    success: true,
-                    month_key: monthKey,
-                    closed_at: closedAt,
-                    week_ids: ids,
-                  })
-                },
-              )
+        ensureAllWeeksClosed(ids, (lockErr) => {
+          if (lockErr) {
+            const message =
+              lockErr.message && String(lockErr.message).includes("Con tuan chua khoa")
+                ? "Tất cả các tuần trong tháng phải được tổng kết trước."
+                : lockErr.message
+            return res.status(lockErr.status || 500).json({ error: message })
+          }
+          loadAdjustments("month_adjustments", "month_key", monthKey, (err2, adjMap) => {
+            if (err2) return res.status(500).json({ error: err2.message })
+            computePeriodFromWeeks(ids, adjMap, (err3, rawRows) => {
+              if (err3) return res.status(500).json({ error: err3.message })
+              const rows = toMonthRows(rawRows)
+              const rowsByGrade = periodToRowsByGrade(rows)
+              writePeriodScores("month_scores", "month_key", monthKey, rowsByGrade, (err4) => {
+                if (err4) return res.status(500).json({ error: err4.message })
+                const closedAt = time.now()
+                upsertPeriodSummary(
+                  "month_summaries",
+                  "month_key",
+                  monthKey,
+                  ids,
+                  closedAt,
+                  (err5) => {
+                    if (err5) return res.status(500).json({ error: err5.message })
+                    res.json({
+                      success: true,
+                      month_key: monthKey,
+                      closed_at: closedAt,
+                      week_ids: ids,
+                    })
+                  },
+                )
+              })
             })
           })
         })
@@ -3309,9 +4594,9 @@ router.get(
               if (err2) return res.status(500).json({ error: err2.message })
 
               const weekMetaById = new Map()
-              ;(weekMetaRows || []).forEach((w) => {
-                weekMetaById.set(Number(w.id), Number(w.week_number))
-              })
+                ; (weekMetaRows || []).forEach((w) => {
+                  weekMetaById.set(Number(w.id), Number(w.week_number))
+                })
 
               const details = []
               const sortedWeekIds = [...weekIds].sort((a, b) => {
@@ -3374,9 +4659,9 @@ router.get(
           const rows = toMonthRows(rawRows)
           const byGrade = periodToRowsByGrade(rows)
           exportExcelWorkbookForMonth(res, {
-            fileName: `ket_qua_thi_dua_thang_${monthKey}.xlsx`,
+            fileName: `ket_qua_thi_dua_thang_${monthKey.replace(/[\\/]/g, "-")}.xlsx`,
             periodTitleByGrade: (g) => `KẾT QUẢ THI ĐUA CỜ ĐỎ KHỐI ${g}`,
-            periodLine2: `Tháng ${monthKey.slice(5, 7)}/${monthKey.slice(0, 4)}`,
+            periodLine2: monthPeriodLabel(monthKey),
             rowsByGrade: byGrade,
           })
         })
@@ -3396,14 +4681,52 @@ router.get(
   (req, res) => {
     db.all(
       `
-        SELECT semester_key, week_ids, month_keys, closed_at, updated_at
-        FROM semester_summaries
-        ORDER BY semester_key DESC
+        SELECT
+          s.id,
+          s.school_year_id,
+          y.name as school_year_name,
+          s.semester_number,
+          s.name,
+          (y.name || '-HK' || s.semester_number) as semester_key,
+          ss.closed_at,
+          ss.updated_at,
+          COALESCE(
+            json_agg(DISTINCT m.month_key) FILTER (WHERE m.month_key IS NOT NULL),
+            '[]'
+          )::text as month_keys,
+          COALESCE(
+            json_agg(w.id ORDER BY w.week_number ASC, w.start_date ASC, w.id ASC)
+              FILTER (WHERE w.id IS NOT NULL),
+            '[]'
+          )::text as week_ids
+        FROM semesters s
+        JOIN school_years y
+          ON y.id = s.school_year_id
+        LEFT JOIN semester_summaries ss
+          ON ss.semester_key = (y.name || '-HK' || s.semester_number)
+        LEFT JOIN months m
+          ON m.semester_id = s.id
+        LEFT JOIN schedule_weeks w
+          ON w.month_id = m.id
+        GROUP BY
+          s.id,
+          s.school_year_id,
+          y.name,
+          s.semester_number,
+          s.name,
+          ss.closed_at,
+          ss.updated_at
+        ORDER BY y.name DESC, s.semester_number ASC
       `,
       [],
       (err, rows) => {
         if (err) return res.status(500).json({ error: err.message })
         const out = (rows || []).map((r) => ({
+          id: r.id,
+          school_year_id: r.school_year_id,
+          school_year_name: r.school_year_name,
+          semester_number: r.semester_number,
+          name: r.name,
           semester_key: r.semester_key,
           week_ids: parseJsonList(r.week_ids),
           month_keys: parseJsonList(r.month_keys),
@@ -3473,10 +4796,10 @@ router.post(
           loadPeriodScores("semester_scores", "semester_key", semesterKey, (err3, scores) => {
             if (err3) return res.status(500).json({ error: err3.message })
             const byGrade = { 10: [], 11: [], 12: [] }
-            ;(scores || []).forEach((r) => {
-              const g = Number(r.grade)
-              if (g === 10 || g === 11 || g === 12) byGrade[g].push(r)
-            })
+              ; (scores || []).forEach((r) => {
+                const g = Number(r.grade)
+                if (g === 10 || g === 11 || g === 12) byGrade[g].push(r)
+              })
             res.json({
               semester_key: semesterKey,
               week_ids: meta?.week_ids || [],
@@ -3570,6 +4893,26 @@ router.post(
   },
 )
 
+router.delete(
+  "/admin/semester/adjustment",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const semesterKey = normalizeSemesterKey(req.body.semester_key || req.query.semester_key)
+    const className = String(req.body.class_name || req.query.class_name || "").trim().toUpperCase()
+    if (!semesterKey || !className) return res.status(400).json({ error: "Missing fields" })
+
+    isPeriodClosed("semester_summaries", "semester_key", semesterKey, (err, closed) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (closed) return res.status(403).json({ error: "Semester closed" })
+      deleteAdjustment("semester_adjustments", "semester_key", semesterKey, className, (deleteErr, deleted) => {
+        if (deleteErr) return res.status(500).json({ error: deleteErr.message })
+        res.json({ success: true, deleted })
+      })
+    })
+  },
+)
+
 router.post(
   "/admin/semester/close",
   requireLogin,
@@ -3584,16 +4927,32 @@ router.post(
 
       const ensureWeeks = (ids, monthKeys) => {
         if (!ids.length) return res.status(400).json({ error: "Missing week_ids" })
-        loadAdjustments("semester_adjustments", "semester_key", semesterKey, (err2, adjMap) => {
-          if (err2) return res.status(500).json({ error: err2.message })
-          computePeriodFromWeeks(ids, adjMap, (err3, rows) => {
-            if (err3) return res.status(500).json({ error: err3.message })
-            const rowsByGrade = periodToRowsByGrade(rows)
-            writePeriodScores("semester_scores", "semester_key", semesterKey, rowsByGrade, (err4) => {
-              if (err4) return res.status(500).json({ error: err4.message })
-              const closedAt = time.now()
-              db.run(
-                `
+        ensureAllMonthsClosed(monthKeys || [], (monthLockErr) => {
+          if (monthLockErr) {
+            const message =
+              monthLockErr.message && String(monthLockErr.message).includes("Con thang chua khoa")
+                ? "Tất cả các tháng trong học kỳ phải được tổng kết trước."
+                : monthLockErr.message
+            return res.status(monthLockErr.status || 500).json({ error: message })
+          }
+          ensureAllWeeksClosed(ids, (weekLockErr) => {
+            if (weekLockErr) {
+              const message =
+                weekLockErr.message && String(weekLockErr.message).includes("Con tuan chua khoa")
+                  ? "Tất cả các tuần trong học kỳ phải được tổng kết trước."
+                  : weekLockErr.message
+              return res.status(weekLockErr.status || 500).json({ error: message })
+            }
+            loadAdjustments("semester_adjustments", "semester_key", semesterKey, (err2, adjMap) => {
+              if (err2) return res.status(500).json({ error: err2.message })
+              computePeriodFromWeeks(ids, adjMap, (err3, rows) => {
+                if (err3) return res.status(500).json({ error: err3.message })
+                const rowsByGrade = periodToRowsByGrade(rows)
+                writePeriodScores("semester_scores", "semester_key", semesterKey, rowsByGrade, (err4) => {
+                  if (err4) return res.status(500).json({ error: err4.message })
+                  const closedAt = time.now()
+                  db.run(
+                    `
                   INSERT INTO semester_summaries
                   (semester_key, week_ids, month_keys, closed_at, created_at, updated_at)
                   VALUES(?,?,?,?,?,?)
@@ -3604,17 +4963,19 @@ router.post(
                     closed_at=excluded.closed_at,
                     updated_at=excluded.updated_at
                 `,
-                [semesterKey, JSON.stringify(ids), JSON.stringify(monthKeys || []), closedAt, closedAt, closedAt],
-                (err5) => {
-                  if (err5) return res.status(500).json({ error: err5.message })
-                  res.json({
-                    success: true,
-                    semester_key: semesterKey,
-                    closed_at: closedAt,
-                    week_ids: ids,
-                  })
-                },
-              )
+                    [semesterKey, JSON.stringify(ids), JSON.stringify(monthKeys || []), closedAt, closedAt, closedAt],
+                    (err5) => {
+                      if (err5) return res.status(500).json({ error: err5.message })
+                      res.json({
+                        success: true,
+                        semester_key: semesterKey,
+                        closed_at: closedAt,
+                        week_ids: ids,
+                      })
+                    },
+                  )
+                })
+              })
             })
           })
         })
@@ -3699,7 +5060,8 @@ router.get(
         computePeriodFromWeeks(weekIds, adjMap, (err, rows) => {
           if (err) return res.status(500).json({ error: err.message })
           const byGrade = periodToRowsByGrade(rows)
-          const hk = semesterKey.toUpperCase().endsWith("HK1") ? "I" : "II"
+          const hkNumber = semesterKey.match(/HK([1-9])$/i)?.[1] || ""
+          const hk = romanNumeral(Number(hkNumber))
           exportExcelWorkbookForPeriod(res, {
             fileName: `ket_qua_thi_dua_${semesterKey}.xlsx`,
             periodTitleByGrade: (g) => `KẾT QUẢ THI ĐUA CỜ ĐỎ KHỐI ${g}`,
@@ -3723,15 +5085,43 @@ router.get(
   (req, res) => {
     db.all(
       `
-        SELECT year_key, week_ids, semester_keys, closed_at, updated_at
-        FROM year_summaries
-        ORDER BY year_key DESC
+        SELECT
+          y.id,
+          y.name as year_key,
+          y.start_year,
+          y.end_year,
+          ys.closed_at,
+          ys.updated_at,
+          COALESCE(
+            json_agg(DISTINCT (y.name || '-HK' || s.semester_number))
+              FILTER (WHERE s.id IS NOT NULL),
+            '[]'
+          )::text as semester_keys,
+          COALESCE(
+            json_agg(w.id ORDER BY s.semester_number ASC, ${monthOrderSql("m")} ASC, w.week_number ASC, w.id ASC)
+              FILTER (WHERE w.id IS NOT NULL),
+            '[]'
+          )::text as week_ids
+        FROM school_years y
+        LEFT JOIN year_summaries ys
+          ON ys.year_key = y.name
+        LEFT JOIN semesters s
+          ON s.school_year_id = y.id
+        LEFT JOIN months m
+          ON m.semester_id = s.id
+        LEFT JOIN schedule_weeks w
+          ON w.month_id = m.id
+        GROUP BY y.id, y.name, y.start_year, y.end_year, ys.closed_at, ys.updated_at
+        ORDER BY y.start_year DESC
       `,
       [],
       (err, rows) => {
         if (err) return res.status(500).json({ error: err.message })
         const out = (rows || []).map((r) => ({
+          id: r.id,
           year_key: r.year_key,
+          start_year: r.start_year,
+          end_year: r.end_year,
           week_ids: parseJsonList(r.week_ids),
           semester_keys: parseJsonList(r.semester_keys),
           closed_at: r.closed_at || null,
@@ -3800,10 +5190,10 @@ router.post(
           loadPeriodScores("year_scores", "year_key", yearKey, (err3, scores) => {
             if (err3) return res.status(500).json({ error: err3.message })
             const byGrade = { 10: [], 11: [], 12: [] }
-            ;(scores || []).forEach((r) => {
-              const g = Number(r.grade)
-              if (g === 10 || g === 11 || g === 12) byGrade[g].push(r)
-            })
+              ; (scores || []).forEach((r) => {
+                const g = Number(r.grade)
+                if (g === 10 || g === 11 || g === 12) byGrade[g].push(r)
+              })
             res.json({
               year_key: yearKey,
               week_ids: meta?.week_ids || [],
@@ -3888,6 +5278,26 @@ router.post(
   },
 )
 
+router.delete(
+  "/admin/year/adjustment",
+  requireLogin,
+  requireRole(["admin"]),
+  (req, res) => {
+    const yearKey = normalizeYearKey(req.body.year_key || req.query.year_key)
+    const className = String(req.body.class_name || req.query.class_name || "").trim().toUpperCase()
+    if (!yearKey || !className) return res.status(400).json({ error: "Missing fields" })
+
+    isPeriodClosed("year_summaries", "year_key", yearKey, (err, closed) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (closed) return res.status(403).json({ error: "Year closed" })
+      deleteAdjustment("year_adjustments", "year_key", yearKey, className, (deleteErr, deleted) => {
+        if (deleteErr) return res.status(500).json({ error: deleteErr.message })
+        res.json({ success: true, deleted })
+      })
+    })
+  },
+)
+
 router.post(
   "/admin/year/close",
   requireLogin,
@@ -3902,32 +5312,53 @@ router.post(
 
       const ensureWeeks = (ids, semesterKeys) => {
         if (!ids.length) return res.status(400).json({ error: "Missing week_ids" })
-        loadAdjustments("year_adjustments", "year_key", yearKey, (err2, adjMap) => {
-          if (err2) return res.status(500).json({ error: err2.message })
-          computePeriodFromWeeks(ids, adjMap, (err3, rows) => {
-            if (err3) return res.status(500).json({ error: err3.message })
-            const rowsByGrade = periodToRowsByGrade(rows)
-            writePeriodScores("year_scores", "year_key", yearKey, rowsByGrade, (err4) => {
-              if (err4) return res.status(500).json({ error: err4.message })
-              const closedAt = time.now()
-              db.run(
-                `
-                  INSERT INTO year_summaries
-                  (year_key, week_ids, semester_keys, closed_at, created_at, updated_at)
-                  VALUES(?,?,?,?,?,?)
-                  ON CONFLICT(year_key)
-                  DO UPDATE SET
-                    week_ids=excluded.week_ids,
-                    semester_keys=excluded.semester_keys,
-                    closed_at=excluded.closed_at,
-                    updated_at=excluded.updated_at
-                `,
-                [yearKey, JSON.stringify(ids), JSON.stringify(semesterKeys || []), closedAt, closedAt, closedAt],
-                (err5) => {
-                  if (err5) return res.status(500).json({ error: err5.message })
-                  res.json({ success: true, year_key: yearKey, closed_at: closedAt, week_ids: ids })
-                },
-              )
+
+        ensureAllSemestersClosed(semesterKeys || [], (semesterLockErr) => {
+          if (semesterLockErr) {
+            const message =
+              semesterLockErr.message && String(semesterLockErr.message).includes("Con hoc ky chua khoa")
+                ? "Không thể tổng kết năm học khi vẫn còn học kỳ chưa khóa."
+                : semesterLockErr.message
+            return res.status(semesterLockErr.status || 500).json({ error: message })
+          }
+
+          ensureAllWeeksClosed(ids, (weekLockErr) => {
+            if (weekLockErr) {
+              const message =
+                weekLockErr.message && String(weekLockErr.message).includes("Con tuan chua khoa")
+                  ? "Tất cả các tuần trong năm học phải được tổng kết trước."
+                  : weekLockErr.message
+              return res.status(weekLockErr.status || 500).json({ error: message })
+            }
+
+            loadAdjustments("year_adjustments", "year_key", yearKey, (err2, adjMap) => {
+              if (err2) return res.status(500).json({ error: err2.message })
+              computePeriodFromWeeks(ids, adjMap, (err3, rows) => {
+                if (err3) return res.status(500).json({ error: err3.message })
+                const rowsByGrade = periodToRowsByGrade(rows)
+                writePeriodScores("year_scores", "year_key", yearKey, rowsByGrade, (err4) => {
+                  if (err4) return res.status(500).json({ error: err4.message })
+                  const closedAt = time.now()
+                  db.run(
+                    `
+                      INSERT INTO year_summaries
+                      (year_key, week_ids, semester_keys, closed_at, created_at, updated_at)
+                      VALUES(?,?,?,?,?,?)
+                      ON CONFLICT(year_key)
+                      DO UPDATE SET
+                        week_ids=excluded.week_ids,
+                        semester_keys=excluded.semester_keys,
+                        closed_at=excluded.closed_at,
+                        updated_at=excluded.updated_at
+                    `,
+                    [yearKey, JSON.stringify(ids), JSON.stringify(semesterKeys || []), closedAt, closedAt, closedAt],
+                    (err5) => {
+                      if (err5) return res.status(500).json({ error: err5.message })
+                      res.json({ success: true, year_key: yearKey, closed_at: closedAt, week_ids: ids })
+                    },
+                  )
+                })
+              })
             })
           })
         })
@@ -4031,36 +5462,206 @@ router.delete(
   "/admin/session/:id",
   requireLogin,
   requireRole(["admin"]),
-  (req,res)=>{
+  (req, res) => {
 
     const id = req.params.id
 
-    // FKs are enforced and configured with ON DELETE CASCADE, so deleting the session
-    // will delete violations/signatures/logs/daily_bonus automatically.
-    db.run(
-      "DELETE FROM duty_sessions WHERE id=?",
-      [id],
-      function(err){
+    ensureSessionWeekUnlocked(id, (lockErr) => {
+      if (lockErr) return res.status(lockErr.status || 500).json({ error: lockErr.message })
 
-        if(err){
-          return res.status(500).json({error:err.message})
+      // FKs are enforced and configured with ON DELETE CASCADE, so deleting the session
+      // will delete violations/signatures/logs/daily_bonus automatically.
+      db.run(
+        "DELETE FROM duty_sessions WHERE id=?",
+        [id],
+        function (err) {
+
+          if (err) {
+            return res.status(500).json({ error: err.message })
+          }
+
+          res.json({ success: true, deleted: this.changes })
+
         }
-
-        res.json({success:true,deleted:this.changes})
-
-      }
-    )
+      )
+    })
 
   }
 )
 
+function sendClassPeriodTree(req, res) {
+  ; (async () => {
+    try {
+      const tree = await loadCurrentPeriodTree()
+      res.json(tree)
+    } catch (err) {
+      res.status(500).json({ error: err.message })
+    }
+  })()
+}
+
+function sendClassPeriodSummary(periodType, getKey) {
+  return (req, res) => {
+    const className = req.session.user?.class_name
+    const key = getKey(req)
+    if (!className) return res.status(400).json({ error: "Missing class" })
+    if (!key) return res.status(400).json({ error: "Invalid period" })
+
+    loadComputedPeriodSummary(periodType, key, (err, result) => {
+      if (err) return res.status(err.status || 500).json({ error: err.message })
+      res.json(
+        buildClassPeriodPayload({
+          periodType,
+          key,
+          meta: result.meta,
+          scoresByGrade: result.scores_by_grade,
+          className,
+        }),
+      )
+    })
+  }
+}
+
+function sendClassWeekSummary(req, res) {
+  const weekId = Number(req.params.weekId)
+  const className = req.session.user?.class_name
+  if (!weekId) return res.status(400).json({ error: "Invalid week" })
+  if (!className) return res.status(400).json({ error: "Missing class" })
+
+  loadComputedWeekSummary(weekId, (err, result) => {
+    if (err) return res.status(err.status || 500).json({ error: err.message })
+    const payload = buildClassPeriodPayload({
+      periodType: "week",
+      key: String(weekId),
+      meta: { closed_at: result.closed_at, week_ids: [weekId] },
+      scoresByGrade: result.scores_by_grade,
+      className,
+    })
+    res.json({
+      week: result.week,
+      closed_at: result.closed_at,
+      scores: result.scores || [],
+      ...payload,
+    })
+  })
+}
+
+function banCanSuPaths(path) {
+  return [path, path.replace("/ban_can_su", "/bancansu")]
+}
+
+function ensureSignedSnapshotAsync(sessionId) {
+  return new Promise((resolve, reject) => ensureSignedSnapshot(sessionId, (error, result) => error ? reject(error) : resolve(result)))
+}
+
+function syncSignedStatusAfterChangeAsync(sessionId, action) {
+  return new Promise((resolve, reject) => syncSignedStatusAfterChange(sessionId, action, (error, result) => error ? reject(error) : resolve(result)))
+}
+
+function ensureCoDoViolationPermission(weekId, ruleId, previousRuleId, cb) {
+  syncWeekStatus(weekId, (stateErr, week) => {
+    if (stateErr) return cb(stateErr)
+    if (!week) return cb(Object.assign(new Error("Week not found"), { status: 404 }))
+    if (week.status === WEEK_STATUSES.SUMMARIZED) {
+      return cb(Object.assign(new Error("Week closed"), { status: 403 }))
+    }
+
+    const ids = [...new Set([Number(ruleId), previousRuleId ? Number(previousRuleId) : null].filter(Boolean))]
+    const placeholders = ids.map(() => "?").join(",")
+    db.all(`SELECT id, category FROM rules WHERE id IN (${placeholders})`, ids, (ruleErr, rows) => {
+      if (ruleErr) return cb(ruleErr)
+      if (rows.length !== ids.length) return cb(Object.assign(new Error("Rule not found"), { status: 404 }))
+      getLimitedEditCategories()
+        .then((categories) => {
+          if (week.status === WEEK_STATUSES.LIMITED_EDIT && rows.some((row) => !categories.includes(String(row.category || "").trim()))) {
+            return cb(Object.assign(new Error("Chỉ được chỉnh sửa lỗi thuộc category được cấu hình sau thời điểm kết thúc tuần"), { status: 403 }))
+          }
+          cb(null, week)
+        })
+        .catch(cb)
+    })
+  })
+}
+
+function recordRevision(sessionId, action, req, metadata, cb) {
+  const user = req.session.user || {}
+  db.run(
+    `INSERT INTO duty_revision_logs (session_id, action, created_at, actor_id, actor_role, metadata) VALUES (?, ?, ?, ?, ?, ?::jsonb)`,
+    [sessionId, action, time.now(), user.class_id || null, user.role || null, JSON.stringify({ actor_name: user.username || user.class_name || null, ...metadata })],
+    cb,
+  )
+}
+
+router.get(
+  banCanSuPaths("/ban_can_su/period-tree"),
+  requireLogin,
+  requireRole(["ban_can_su"]),
+  sendClassPeriodTree,
+)
+
+router.get(
+  banCanSuPaths("/ban_can_su/week/:weekId/summary"),
+  requireLogin,
+  requireRole(["ban_can_su"]),
+  sendClassWeekSummary,
+)
+
+router.get(
+  banCanSuPaths("/ban_can_su/month/:monthKey/summary"),
+  requireLogin,
+  requireRole(["ban_can_su"]),
+  sendClassPeriodSummary("month", (req) => normalizeMonthKey(req.params.monthKey)),
+)
+
+router.get(
+  banCanSuPaths("/ban_can_su/semester/:semesterKey/summary"),
+  requireLogin,
+  requireRole(["ban_can_su"]),
+  sendClassPeriodSummary("semester", (req) => normalizeSemesterKey(req.params.semesterKey)),
+)
+
+router.get(
+  banCanSuPaths("/ban_can_su/year/:yearKey/summary"),
+  requireLogin,
+  requireRole(["ban_can_su"]),
+  sendClassPeriodSummary("year", (req) => normalizeYearKey(req.params.yearKey)),
+)
+
+router.get(
+  "/gvcn/period-tree",
+  requireLogin,
+  requireRole(["gvcn"]),
+  sendClassPeriodTree,
+)
+
+router.get(
+  "/gvcn/month/:monthKey/summary",
+  requireLogin,
+  requireRole(["gvcn"]),
+  sendClassPeriodSummary("month", (req) => normalizeMonthKey(req.params.monthKey)),
+)
+
+router.get(
+  "/gvcn/semester/:semesterKey/summary",
+  requireLogin,
+  requireRole(["gvcn"]),
+  sendClassPeriodSummary("semester", (req) => normalizeSemesterKey(req.params.semesterKey)),
+)
+
+router.get(
+  "/gvcn/year/:yearKey/summary",
+  requireLogin,
+  requireRole(["gvcn"]),
+  sendClassPeriodSummary("year", (req) => normalizeYearKey(req.params.yearKey)),
+)
+
 /*
-BANCANSU: my incoming sessions (sessions where my class is duty_class) in current week
+BAN CAN SU: my incoming sessions (sessions where my class is duty_class) in current week
 */
 router.get(
-  "/bancansu/week",
+  banCanSuPaths("/ban_can_su/week"),
   requireLogin,
-  requireRole(["bancansu"]),
+  requireRole(["ban_can_su"]),
   (req, res) => {
     const today = time.today()
     const dutyClass = req.session.user?.class_name
@@ -4072,7 +5673,7 @@ router.get(
 
       isWeekClosed(week.id, (err, closed) => {
         if (!err && !closed && !isSunday(today)) {
-          ensureDailySessionsForDate({ weekId: week.id, date: today }, () => {})
+          ensureDailySessionsForDate({ weekId: week.id, date: today }, () => { })
         }
       })
 
@@ -4081,24 +5682,26 @@ router.get(
         [week.id, dutyClass],
         (err, rows) => {
           if (err) return res.status(500).json({ error: err.message })
-          res.json({ week, sessions: rows || [] })
-        },
-      )
+          withBaseScore((baseErr, baseScore) => {
+            if (baseErr) return res.status(500).json({ error: baseErr.message })
+            res.json({ week, sessions: rows || [], base_points: baseScore })
+          })
+        })
     })
   },
 )
 
 /*
-BANCANSU: list all weeks (for selection)
+BAN CAN SU: list all weeks (for selection)
 */
 router.get(
-  "/bancansu/weeks",
+  banCanSuPaths("/ban_can_su/weeks"),
   requireLogin,
-  requireRole(["bancansu"]),
+  requireRole(["ban_can_su"]),
   (req, res) => {
     db.all(
       `
-        SELECT w.id, w.week_number, w.start_date, w.end_date, c.closed_at
+        SELECT w.id, w.week_number, w.start_date, w.end_date, w.start_datetime, w.end_datetime, w.status, c.closed_at
         FROM schedule_weeks w
         LEFT JOIN week_closings c
           ON c.week_id = w.id
@@ -4114,12 +5717,12 @@ router.get(
 )
 
 /*
-BANCANSU: sessions for a specific week (my class as duty_class)
+BAN CAN SU: sessions for a specific week (my class as duty_class)
 */
 router.get(
-  "/bancansu/week/:weekId",
+  banCanSuPaths("/ban_can_su/week/:weekId"),
   requireLogin,
-  requireRole(["bancansu"]),
+  requireRole(["ban_can_su"]),
   (req, res) => {
     const weekId = Number(req.params.weekId)
     const dutyClass = req.session.user?.class_name
@@ -4134,11 +5737,11 @@ router.get(
         if (!week) return res.status(404).json({ error: "Week not found" })
 
         const today = time.today()
-        const isCurrentWeek = week.start_date <= today && today <= week.end_date
+        const isCurrentWeek = isWeekCurrent(week)
 
         isWeekClosed(week.id, (err, closed) => {
           if (!err && !closed && isCurrentWeek && !isSunday(today)) {
-            ensureDailySessionsForDate({ weekId: week.id, date: today }, () => {})
+            ensureDailySessionsForDate({ weekId: week.id, date: today }, () => { })
           }
 
           aggregateSessions(
@@ -4146,7 +5749,10 @@ router.get(
             [week.id, dutyClass],
             (err, rows) => {
               if (err) return res.status(500).json({ error: err.message })
-              res.json({ week, sessions: rows || [] })
+              withBaseScore((baseErr, baseScore) => {
+                if (baseErr) return res.status(500).json({ error: baseErr.message })
+                res.json({ week, sessions: rows || [], base_points: baseScore })
+              })
             },
           )
         })
@@ -4156,12 +5762,12 @@ router.get(
 )
 
 /*
-BANCANSU: view incoming session detail (current week)
+BAN CAN SU: view incoming session detail (current week)
 */
 router.get(
-  "/bancansu/session/:id",
+  banCanSuPaths("/ban_can_su/session/:id"),
   requireLogin,
-  requireRole(["bancansu"]),
+  requireRole(["ban_can_su"]),
   (req, res) => {
     const id = req.params.id
     const dutyClass = req.session.user?.class_name
@@ -4175,6 +5781,10 @@ router.get(
           b.min_score as bonus_min_score,
           b.source as bonus_source,
           ds.photo_path as signature_photo_path,
+          ds.signature_svg,
+          ds.signature_width,
+          ds.signature_height,
+          COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
           ds.signed_at as signature_signed_at
         FROM duty_sessions s
         LEFT JOIN daily_bonus b
@@ -4192,7 +5802,7 @@ router.get(
         if (!session) return res.status(404).json({ error: "Session not found" })
 
         db.get(
-          `SELECT id,week_number,start_date,end_date FROM schedule_weeks WHERE id=? LIMIT 1`,
+          `SELECT id,week_number,start_date,end_date,start_datetime,end_datetime,status FROM schedule_weeks WHERE id=? LIMIT 1`,
           [session.week_id],
           (err, week) => {
             if (err) return res.status(500).json({ error: err.message })
@@ -4200,7 +5810,9 @@ router.get(
             db.all(
               `
                 SELECT v.id,v.rule_id,v.quantity,v.note,
-                       r.category,r.name,r.score_delta
+                       ${exemptedViolationQuantitySql("v")} AS exempted_quantity,
+                       ${effectiveViolationQuantitySql("v")} AS effective_quantity,
+                       r.category,r.name,COALESCE(v.score_delta_snapshot, r.score_delta) AS score_delta
                 FROM duty_violations v
                 LEFT JOIN rules r
                   ON r.id=v.rule_id
@@ -4221,19 +5833,19 @@ router.get(
 )
 
 /*
-BANCANSU: get duty sessions by red_class
+BAN CAN SU: get duty sessions by red_class
 */
 router.get(
   "/sessions",
   requireLogin,
-  (req,res)=>{
+  (req, res) => {
 
     const redClass = req.query.red_class
-    
+
     let whereSql = "WHERE 1=1"
     let params = []
 
-    if(redClass){
+    if (redClass) {
       whereSql += " AND s.red_class=?"
       params.push(redClass)
     }
@@ -4242,7 +5854,7 @@ router.get(
       whereSql,
       params,
       (err, rows) => {
-        if(err) return res.status(500).json({error:err.message})
+        if (err) return res.status(500).json({ error: err.message })
         res.json(rows || [])
       }
     )
@@ -4260,7 +5872,7 @@ router.get(
   (req, res) => {
     db.all(
       `
-        SELECT w.id, w.week_number, w.start_date, w.end_date, c.closed_at
+        SELECT w.id, w.week_number, w.start_date, w.end_date, w.start_datetime, w.end_datetime, w.status, c.closed_at
         FROM schedule_weeks w
         LEFT JOIN week_closings c
           ON c.week_id = w.id
@@ -4296,11 +5908,11 @@ router.get(
         if (!week) return res.status(404).json({ error: "Week not found" })
 
         const today = time.today()
-        const isCurrentWeek = week.start_date <= today && today <= week.end_date
+        const isCurrentWeek = isWeekCurrent(week)
 
         isWeekClosed(week.id, (err, closed) => {
           if (!err && !closed && isCurrentWeek && !isSunday(today)) {
-            ensureDailySessionsForDate({ weekId: week.id, date: today }, () => {})
+            ensureDailySessionsForDate({ weekId: week.id, date: today }, () => { })
           }
 
           aggregateSessions(
@@ -4308,7 +5920,10 @@ router.get(
             [week.id, dutyClass],
             (err, rows) => {
               if (err) return res.status(500).json({ error: err.message })
-              res.json({ week, sessions: rows || [] })
+              withBaseScore((baseErr, baseScore) => {
+                if (baseErr) return res.status(500).json({ error: baseErr.message })
+                res.json({ week, sessions: rows || [], base_points: baseScore })
+              })
             },
           )
         })
@@ -4340,6 +5955,10 @@ router.get(
           b.min_score as bonus_min_score,
           b.source as bonus_source,
           ds.photo_path as signature_photo_path,
+          ds.signature_svg,
+          ds.signature_width,
+          ds.signature_height,
+          COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
           ds.signed_at as signature_signed_at
         FROM duty_sessions s
         JOIN schedule_weeks w
@@ -4361,7 +5980,9 @@ router.get(
         db.all(
           `
             SELECT v.id,v.rule_id,v.quantity,v.note,
-                   r.category,r.name,r.score_delta
+                   ${exemptedViolationQuantitySql("v")} AS exempted_quantity,
+                   ${effectiveViolationQuantitySql("v")} AS effective_quantity,
+                   r.category,r.name,COALESCE(v.score_delta_snapshot, r.score_delta) AS score_delta
             FROM duty_violations v
             LEFT JOIN rules r
               ON r.id=v.rule_id
@@ -4397,38 +6018,28 @@ router.get(
   requireRole(["gvcn"]),
   (req, res) => {
     const weekId = Number(req.params.weekId)
+    const className = req.session.user?.class_name
     if (!weekId) return res.status(400).json({ error: "Invalid week" })
+    if (!className) return res.status(400).json({ error: "Missing class" })
 
-    db.get(
-      `SELECT * FROM schedule_weeks WHERE id=? LIMIT 1`,
-      [weekId],
-      (err, week) => {
-        if (err) return res.status(500).json({ error: err.message })
-        if (!week) return res.status(404).json({ error: "Week not found" })
-
-        isWeekClosed(weekId, (err, closed, closedAt) => {
-          if (err) return res.status(500).json({ error: err.message })
-          if (!closed) {
-            return res.json({ week, closed_at: null, scores: [] })
-          }
-
-          db.all(
-            `
-              SELECT class_name, score, updated_at
-              FROM weekly_scores
-              WHERE week_id=?
-              ORDER BY score DESC
-            `,
-            [weekId],
-            (err, scores) => {
-              if (err) return res.status(500).json({ error: err.message })
-              res.json({ week, closed_at: closedAt || null, scores: scores || [] })
-            },
-          )
-        })
-      },
-    )
+    loadComputedWeekSummary(weekId, (err, result) => {
+      if (err) return res.status(err.status || 500).json({ error: err.message })
+      const payload = buildClassPeriodPayload({
+        periodType: "week",
+        key: String(weekId),
+        meta: { closed_at: result.closed_at, week_ids: [weekId] },
+        scoresByGrade: result.scores_by_grade,
+        className,
+      })
+      res.json({
+        week: result.week,
+        closed_at: result.closed_at,
+        scores: result.scores || [],
+        ...payload,
+      })
+    })
   },
 )
 
 module.exports = router
+

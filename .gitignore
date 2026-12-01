@@ -16,6 +16,9 @@ coverage/
 **/.env
 **/*.local
 backup.sql
+edp_local.sql
+edp-local-before-*.sql
+edp-restore*/
 # Logs
 *.log
 npm-debug.log*
@@ -26,12 +29,15 @@ lerna-debug.log*
 
 # Editor and OS files
 .vscode/
+.codex/
+.docker-config/
 .idea/
 .DS_Store
 Thumbs.db
 *.swp
 *.swo
 .agents/
+AGENTS.md
 
 # Backend runtime data
 backend/assets/

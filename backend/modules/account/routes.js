@@ -4,12 +4,13 @@ const db = require("../../db")
 
 const requireLogin = require("../../middleware/requireLogin")
 const time = require("../../utils/time")
+const { hashPin } = require("../../utils/pinSecurity")
 
 const router = express.Router()
 
 /*
 POST /api/account/change-password
-Change password for any role (bancansu, co_do, admin, gvcn)
+Change password for any role (ban_can_su, co_do, admin, gvcn)
 body: { old_password, new_password, confirm_password }
 */
 router.post("/change-password", requireLogin, (req, res) => {
@@ -27,22 +28,57 @@ router.post("/change-password", requireLogin, (req, res) => {
     return res.status(400).json({ error: "Mật khẩu phải dài ít nhất 6 ký tự" })
   }
 
-  const role = req.session.user?.role // "bancansu", "co_do", "admin", "gvcn"
+  const role = req.session.user?.role
   const classId = req.session.user?.class_id
+  const username = req.session.user?.username
+
+  if (role === "admin") {
+    if (!username) {
+      return res.status(401).json({ error: "Khong co thong tin tai khoan" })
+    }
+
+    db.get(
+      `SELECT password FROM admins WHERE username=? LIMIT 1`,
+      [username],
+      (err, row) => {
+        if (err) return res.status(500).json({ error: err.message })
+        if (!row) return res.status(404).json({ error: "Admin not found" })
+
+        bcrypt.compare(old_password, row.password, (compareErr, isMatch) => {
+          if (compareErr) return res.status(500).json({ error: compareErr.message })
+
+          if (!isMatch) {
+            return res.status(401).json({ error: "Mat khau cu khong dung" })
+          }
+
+          bcrypt.hash(new_password, 10, (hashErr, hash) => {
+            if (hashErr) return res.status(500).json({ error: hashErr.message })
+
+            db.run(
+              `UPDATE admins SET password=? WHERE username=?`,
+              [hash, username],
+              (updateErr) => {
+                if (updateErr) return res.status(500).json({ error: updateErr.message })
+                res.json({ success: true, message: "Da cap nhat mat khau" })
+              },
+            )
+          })
+        })
+      },
+    )
+
+    return
+  }
 
   if (!role || !classId) {
     return res.status(401).json({ error: "Không có thông tin role" })
   }
 
-  // Role names are not the same as password column names:
-  // - bancansu -> password_bcs
-  // - co_do    -> password_codo
-  // - gvcn     -> password_gvcn
   let passwordColumn = ""
   let flagColumn = ""
-  if (role === "bancansu") {
-    passwordColumn = "password_bcs"
-    flagColumn = "password_changed_bcs"
+  if (role === "ban_can_su") {
+    passwordColumn = "password_ban_can_su"
+    flagColumn = "password_changed_ban_can_su"
   } else if (role === "co_do") {
     passwordColumn = "password_codo"
     flagColumn = "password_changed_codo"
@@ -53,7 +89,6 @@ router.post("/change-password", requireLogin, (req, res) => {
     return res.status(400).json({ error: "Role không hợp lệ" })
   }
 
-  // Get current password hash
   db.get(
     `SELECT ${passwordColumn} FROM accounts WHERE class_id=?`,
     [classId],
@@ -63,36 +98,34 @@ router.post("/change-password", requireLogin, (req, res) => {
 
       const hashedPassword = row[passwordColumn]
 
-      // Verify old password
-      bcrypt.compare(old_password, hashedPassword, (err, isMatch) => {
-        if (err) return res.status(500).json({ error: err.message })
+      bcrypt.compare(old_password, hashedPassword, (compareErr, isMatch) => {
+        if (compareErr) return res.status(500).json({ error: compareErr.message })
 
         if (!isMatch) {
           return res.status(401).json({ error: "Mật khẩu cũ không đúng" })
         }
 
-        // Hash new password
-        bcrypt.hash(new_password, 10, (err, hash) => {
-          if (err) return res.status(500).json({ error: err.message })
+        bcrypt.hash(new_password, 10, (hashErr, hash) => {
+          if (hashErr) return res.status(500).json({ error: hashErr.message })
 
           const now = time.now()
           db.run(
             `UPDATE accounts SET ${passwordColumn}=?, ${flagColumn}=1, password_changed=1, created_at=? WHERE class_id=?`,
             [hash, now, classId],
-            (err) => {
-              if (err) return res.status(500).json({ error: err.message })
+            (updateErr) => {
+              if (updateErr) return res.status(500).json({ error: updateErr.message })
               res.json({ success: true, message: "Đã cập nhật mật khẩu" })
-            }
+            },
           )
         })
       })
-    }
+    },
   )
 })
 
 /*
 POST /api/account/change-pin
-Change PIN for BCS only
+Change PIN for Ban cán sự only
 body: { old_pin, new_pin, confirm_pin }
 */
 router.post("/change-pin", requireLogin, (req, res) => {
@@ -100,9 +133,8 @@ router.post("/change-pin", requireLogin, (req, res) => {
   const role = req.session.user?.role
   const classId = req.session.user?.class_id
 
-  // Only BCS can change PIN
-  if (role !== "bancansu") {
-    return res.status(403).json({ error: "Chỉ lớp trưởng mới có PIN" })
+  if (role !== "ban_can_su") {
+    return res.status(403).json({ error: "Chỉ Ban cán sự mới có PIN" })
   }
 
   if (!old_pin || !new_pin || !confirm_pin) {
@@ -121,29 +153,42 @@ router.post("/change-pin", requireLogin, (req, res) => {
     return res.status(401).json({ error: "Không có thông tin lớp" })
   }
 
-  // Get current PIN
   db.get(
-    `SELECT pin_bcs FROM accounts WHERE class_id=?`,
+    `SELECT pin_ban_can_su FROM accounts WHERE class_id=?`,
     [classId],
-    (err, row) => {
+    async (err, row) => {
       if (err) return res.status(500).json({ error: err.message })
       if (!row) return res.status(404).json({ error: "Account not found" })
 
-      // Verify old PIN (simple string comparison since it's not hashed)
-      if (String(row.pin_bcs) !== String(old_pin)) {
+      const storedPin = String(row.pin_ban_can_su || "").trim()
+
+      let matches = false
+      try {
+        matches = storedPin ? await bcrypt.compare(String(old_pin), storedPin) : false
+      } catch (compareErr) {
+        return res.status(500).json({ error: compareErr.message })
+      }
+
+      if (!matches) {
         return res.status(401).json({ error: "Mã PIN cũ không đúng" })
       }
 
-      // Update with new PIN
+      const hashedPin = await hashPin(new_pin)
+
       db.run(
-        `UPDATE accounts SET pin_bcs=? WHERE class_id=?`,
-        [String(new_pin), classId],
-        (err) => {
-          if (err) return res.status(500).json({ error: err.message })
+        `UPDATE accounts
+         SET pin_ban_can_su=?,
+             pin_failed_attempts=0,
+             pin_locked_until=0,
+             pin_version=COALESCE(pin_version, 1) + 1
+         WHERE class_id=?`,
+        [hashedPin, classId],
+        (updateErr) => {
+          if (updateErr) return res.status(500).json({ error: updateErr.message })
           res.json({ success: true, message: "Đã cập nhật mã PIN" })
-        }
+        },
       )
-    }
+    },
   )
 })
 
@@ -165,7 +210,7 @@ router.get("/profile", requireLogin, (req, res) => {
         class_id,
         password_changed,
         password_changed_gvcn,
-        password_changed_bcs,
+        password_changed_ban_can_su,
         password_changed_codo,
         created_at
      FROM accounts
@@ -176,8 +221,8 @@ router.get("/profile", requireLogin, (req, res) => {
       if (!row) return res.status(404).json({ error: "Account not found" })
 
       const rolePasswordChanged =
-        role === "bancansu"
-          ? row.password_changed_bcs
+        role === "ban_can_su"
+          ? row.password_changed_ban_can_su
           : role === "co_do"
             ? row.password_changed_codo
             : role === "gvcn"
@@ -191,7 +236,7 @@ router.get("/profile", requireLogin, (req, res) => {
         password_changed: rolePasswordChanged === 1,
         created_at: row.created_at,
       })
-    }
+    },
   )
 })
 

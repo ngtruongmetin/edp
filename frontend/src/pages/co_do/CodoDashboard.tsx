@@ -1,294 +1,337 @@
 import { useEffect, useState } from "react"
-import { useNavigate, useOutletContext } from "react-router-dom"
+import { useNavigate } from "react-router-dom"
 import { api } from "../../api/api"
+import { useAuth } from "../../auth/AuthContext"
 
 import Navbar from "../../components/Navbar"
+import SignatureDisplay from "../../components/SignatureDisplay"
 import Footer from "../../components/Footer"
 import toast from "react-hot-toast"
 import { formatDutyStatus } from "../../utils/dutyFormat"
 import { usePageTitle } from "../../utils/usePageTitle"
+import { useDutyOffline } from "../../offline/duty/DutyOfflineContext"
+import type { OfflineDutySession } from "../../offline/duty/types"
 
 type Assignment = {
-  red_class:string
-  duty_class:string
+  red_class: string
+  duty_class: string
 }
 
 type Week = {
-  id?:number
-  week_number:number
-  start_date:string
-  end_date:string
+  id?: number
+  week_number: number
+  start_date: string
+  end_date: string
 }
 
 type ScheduleRes = {
-  week:Week
-  assignments:Assignment[]
+  week: Week
+  assignments: Assignment[]
 }
 
-export default function CoDoDashboard(){
+type DutySessionListItem = {
+  id: number
+  date: string
+  red_class: string
+  duty_class: string
+  status: "draft" | "signed"
+  total_score?: number
+  violation_score?: number
+  bonus_points?: number
+  signature_svg?: string | null
+  confirmation_method?: string | null
+}
+
+export default function CoDoDashboard() {
   usePageTitle("EDP | Cờ đỏ")
+  const { user: authUser, isOffline } = useAuth()
+  const { repository, syncNow, offlineEnabled } = useDutyOffline()
 
-  const context = useOutletContext<any>()
-  const setShowChangePassword = context?.setShowChangePassword as
-    | ((open: boolean) => void)
-    | undefined
+  const [time, setTime] = useState("")
+  const [date, setDate] = useState("")
 
-  const [time,setTime] = useState("")
-  const [date,setDate] = useState("")
+  const [className, setClassName] = useState("")
+  const [dutyClassCurrent, setDutyClassCurrent] = useState<string | null>(null)
+  const [dutyClassView, setDutyClassView] = useState<string | null>(null)
 
-  const [className,setClassName] = useState("")
-  const [dutyClassCurrent,setDutyClassCurrent] = useState<string | null>(null)
-  const [dutyClassView,setDutyClassView] = useState<string | null>(null)
-
-  const [weeks,setWeeks] = useState<Week[]>([])
-  const [weekId,setWeekId] = useState<number | null>(null)
-  const [currentWeekId,setCurrentWeekId] = useState<number | null>(null)
-  const [prevWeekId,setPrevWeekId] = useState<number | null>(null)
-  const [week,setWeek] = useState<Week | null>(null)
-  const [myWeekSessions,setMyWeekSessions] = useState<any[]>([])
-  const [detailId,setDetailId] = useState<number | null>(null)
-  const [detail,setDetail] = useState<any>(null)
+  const [weeks, setWeeks] = useState<Week[]>([])
+  const [weekId, setWeekId] = useState<number | null>(null)
+  const [prevWeekId, setPrevWeekId] = useState<number | null>(null)
+  const [week, setWeek] = useState<Week | null>(null)
+  const [myWeekSessions, setMyWeekSessions] = useState<DutySessionListItem[]>([])
+  const [detailId, setDetailId] = useState<number | null>(null)
+  const [detail, setDetail] = useState<any>(null)
 
   const navigate = useNavigate()
+  const dashboardReady = !!className && (week !== null || weeks.length > 0)
 
-  useEffect(()=>{
+  useEffect(() => {
+    setClassName(authUser?.class_name || "")
+  }, [authUser?.class_name])
 
-    loadUser()
-
-    const timer = setInterval(()=>{
-
+  useEffect(() => {
+    const timer = setInterval(() => {
       const now = new Date()
 
-      const h = String(now.getHours()).padStart(2,"0")
-      const m = String(now.getMinutes()).padStart(2,"0")
-      const s = String(now.getSeconds()).padStart(2,"0")
+      const h = String(now.getHours()).padStart(2, "0")
+      const m = String(now.getMinutes()).padStart(2, "0")
+      const s = String(now.getSeconds()).padStart(2, "0")
 
-      const d = String(now.getDate()).padStart(2,"0")
-      const mo = String(now.getMonth()+1).padStart(2,"0")
+      const d = String(now.getDate()).padStart(2, "0")
+      const mo = String(now.getMonth() + 1).padStart(2, "0")
       const y = now.getFullYear()
 
       setTime(`${h}:${m}:${s}`)
       setDate(`${d}/${mo}/${y}`)
+    }, 1000)
 
-    },1000)
+    return () => clearInterval(timer)
+  }, [])
 
-    return ()=>clearInterval(timer)
+  useEffect(() => {
+    if (!className || isOffline) return
+    loadSchedule()
+    loadWeeks()
+  }, [className, isOffline])
 
-  },[])
+  useEffect(() => {
+    if (!weekId || isOffline) return
+    void loadMyWeek(weekId)
+  }, [weekId, isOffline])
 
-  useEffect(()=>{
-    if(className){
-      loadSchedule()
-      loadWeeks()
-    }
-  },[className])
+  useEffect(() => {
+    if (!isOffline || !offlineEnabled) return
+    void repository.getBootstrap().then(async (cached) => {
+      if (!cached) return
+      setClassName(cached.ownerClass)
+      setDutyClassCurrent(cached.dutyClass)
+      setDutyClassView(cached.dutyClass)
+      setWeek(cached.week)
+      setWeeks([cached.week])
+      setWeekId(cached.week.id)
+      await loadCachedWeek(cached.week.id)
+    })
+  }, [isOffline, offlineEnabled, repository])
 
-  useEffect(()=>{
-    if(weekId){
-      loadMyWeek(weekId)
-    }
-  },[weekId])
+  useEffect(() => {
+    if (!className || !dutyClassCurrent || !week?.id) return
+    void repository.saveBootstrap({
+      ownerClass: className,
+      dutyClass: dutyClassCurrent,
+      week: week as Required<Week>,
+    })
+  }, [className, dutyClassCurrent, repository, week])
 
-  async function loadUser(){
-
-    try{
-
-      const res = await api.get("/auth/me")
-
-      setClassName(res.data.class_name)
-
-    }catch(err){
-
-      console.error(err)
-
-    }
-
-  }
-
-
-  async function loadSchedule(){
-
-    try{
-
+  async function loadSchedule() {
+    try {
       const res = await api.get("/schedule")
 
-      const data:ScheduleRes = res.data
+      const data: ScheduleRes = res.data
 
       setWeek(data.week)
 
       const row = data.assignments.find(
-        a => a.red_class === className
+        (a) => a.red_class === className,
       )
 
-      if(row){
+      if (row) {
         setDutyClassCurrent(row.duty_class)
-      }else{
+        if (data.week?.id) {
+          await repository.saveBootstrap({
+            ownerClass: className,
+            dutyClass: row.duty_class,
+            week: data.week as Required<Week>,
+          })
+        }
+      } else {
         setDutyClassCurrent(null)
       }
-
-    }catch(err){
-
+    } catch (err) {
       console.error(err)
-
     }
-
   }
 
-  async function loadWeeks(){
-    try{
+  async function loadWeeks() {
+    try {
       const res = await api.get("/duty/co_do/weeks")
-      const list:Week[] = res.data.weeks || []
+      const list: Week[] = res.data.weeks || []
       setWeeks(list)
 
-      const today = new Date()
-      const todayIso = [
-        today.getFullYear(),
-        String(today.getMonth()+1).padStart(2,"0"),
-        String(today.getDate()).padStart(2,"0")
-      ].join("-")
+      const latest = list[0] || null
+      const previous = list[1] || null
 
-      const currentIndex = list.findIndex(w => w.start_date <= todayIso && todayIso <= w.end_date)
-      const current = currentIndex >= 0 ? list[currentIndex] : null
-      const prev = currentIndex >= 0 ? list[currentIndex + 1] : (list[1] || null)
-
-      setCurrentWeekId(current?.id ?? null)
-      setPrevWeekId(prev?.id ?? null)
-      setWeekId(current?.id ?? list[0]?.id ?? null)
-    }catch(err){
+      setPrevWeekId(previous?.id ?? null)
+      setWeekId(latest?.id ?? null)
+    } catch (err) {
       console.error(err)
     }
   }
 
-  async function loadMyWeek(id:number){
-    try{
+  async function loadMyWeek(id: number) {
+    try {
       const res = await api.get(`/duty/co_do/week/${id}`)
       setWeek(res.data.week || null)
-      setMyWeekSessions(res.data.sessions || [])
+      const sessions: DutySessionListItem[] = res.data.sessions || []
+      setMyWeekSessions(sessions)
+      await Promise.all(sessions.map((item) => repository.cacheServerSession(item, [], res.data.week)))
 
       setDutyClassView(res.data.duty_class || null)
-    }catch(err){
+    } catch (err) {
       console.error(err)
+      await loadCachedWeek(id)
     }
   }
 
-  async function startDutyNow(){
+  async function loadCachedWeek(id?: number) {
+    const cachedSessions = await repository.listSessions()
+    const sessions = cachedSessions
+      .filter((item) => !id || Number(item.week.id) === Number(id))
+      .map((item: OfflineDutySession): DutySessionListItem => ({
+        id: item.serverId || item.localId,
+        date: item.date,
+        red_class: item.redClass,
+        duty_class: item.dutyClass,
+        status: item.status,
+        total_score: item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0) + item.bonusPoints,
+        violation_score: item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0),
+        bonus_points: item.bonusPoints,
+      }))
+    setMyWeekSessions(sessions)
+    if (sessions[0]) setDutyClassView(sessions[0].duty_class)
+  }
 
-    try{
-      await api.post("/duty/create",{})
-      navigate("/co_do/duty")
-    }catch(err:any){
+  async function startDutyNow() {
+    try {
+      const existing = await repository.findCurrentLocalSession()
+      const session = existing || await repository.createSession()
+      void syncNow()
+      navigate(`/co_do/duty/${session.serverId || session.localId}`)
+    } catch (err: any) {
       console.error(err)
-      const msg = err?.response?.data?.error || "Không thể bắt đầu ca trực"
+      const msg = err instanceof Error && err.message === "OFFLINE_DATA_NOT_READY"
+        ? "Thiết bị chưa sẵn sàng làm việc ngoại tuyến."
+        : err instanceof Error && err.message === "OFFLINE_DUTY_DISABLED"
+          ? "Chế độ ngoại tuyến đang tắt. Hãy kết nối mạng để đi trực trực tuyến."
+          : err?.response?.data?.error || "Không thể bắt đầu ca trực"
       toast.error(msg)
     }
-
   }
 
-  function weekday(dateStr:string){
-    if(!dateStr) return ""
-    const [y,m,d] = dateStr.split("-").map(Number)
-    const dt = new Date(y, (m||1)-1, d||1)
-    return dt.toLocaleDateString("vi-VN",{ weekday:"short" })
+  function weekday(dateStr: string) {
+    if (!dateStr) return ""
+    const [y, m, d] = dateStr.split("-").map(Number)
+    const dt = new Date(y, (m || 1) - 1, d || 1)
+    return dt.toLocaleDateString("vi-VN", { weekday: "short" })
   }
 
-  function weekLabelById(id:number | null){
-    if(!id) return "Tuần ?"
-    const found = weeks.find(w=>w.id===id)
+  function weekLabelById(id: number | null) {
+    if (!id) return "Tuần ?"
+    const found = weeks.find((w) => Number(w.id) === Number(id))
     return found?.week_number ? `Tuần ${found.week_number}` : "Tuần ?"
   }
 
-  async function openDetail(id:number){
+  const latestWeek = weeks[0] || null
+
+  async function openDetail(id: number) {
+    navigate(`/co_do/duty/${id}`)
+    return
+
+    if (isOffline) {
+      toast("Chi tiết phiếu cần kết nối mạng")
+      return
+    }
+
     setDetailId(id)
     setDetail(null)
-    try{
+    try {
       const res = await api.get(`/duty/my/session/${id}`)
       setDetail(res.data)
-    }catch(err){
+    } catch (err) {
       console.error(err)
       toast.error("Không tải được phiếu")
     }
   }
 
-  function editSession(id:number){
+  function editSession(id: number) {
+    if (isOffline) {
+      toast("Chức năng chỉnh sửa cần kết nối mạng")
+      return
+    }
+
     navigate(`/co_do/duty/${id}`)
   }
 
-  function formatDate(date:string){
+  function formatDate(date: string) {
+    if (!date) return ""
 
-    if(!date) return ""
-
-    const [y,m,d] = date.split("-")
+    const [y, m, d] = date.split("-")
 
     return `${d}/${m}/${y}`
-
   }
 
-  return(
+  return (
+    <div className="edp-mobile-shell flex flex-col bg-slate-50">
+      <Navbar />
 
-    <div className="min-h-screen flex flex-col bg-slate-50">
-
-      <Navbar/>
-
-      <div className="flex-1 max-w-md mx-auto w-full px-4 pt-5 pb-10 space-y-5">
-
-        {/* HERO */}
-
-        <div className="rounded-3xl bg-gradient-to-br from-[#2e77df] via-[#2b6fd0] to-[#1f5fc0] text-white shadow-lg">
-
-          <div className="px-6 pt-6 pb-5">
-
-            <div className="flex items-center justify-between gap-3">
-              <div className="text-sm opacity-90">
-                Xin chào
+      <div className="flex-1 max-w-md mx-auto w-full px-4 pt-4 pb-28 space-y-4">
+        <div className="overflow-hidden rounded-[28px] bg-gradient-to-br from-[#2e77df] via-[#2b6fd0] to-[#1f5fc0] text-white shadow-[0_18px_42px_rgba(30,64,175,0.28)]">
+          <div className="p-5">
+            <div className="flex items-start gap-3">
+              <div>
+                <div className="text-xs font-semibold uppercase tracking-[0.14em] opacity-80">
+                  Xin chào
+                </div>
+                <div className="mt-1 text-2xl font-semibold tracking-tight">
+                  Cờ đỏ lớp {className || "--"}
+                </div>
               </div>
-              <button
-                onClick={() => setShowChangePassword?.(true)}
-                className="rounded-xl bg-white/20 px-4 py-2 text-sm font-semibold hover:bg-white/30 transition"
-              >
-                Cài đặt
-              </button>
             </div>
 
-            <div className="mt-1 text-2xl font-semibold tracking-tight">
-              Cờ đỏ lớp {className || "--"}
-            </div>
-
-            <div className="mt-4 flex items-baseline justify-between">
-
-              <div className="text-3xl font-semibold tracking-tight">
-                {time}
+            {dashboardReady ? (
+              <div className="mt-5 flex items-end justify-between gap-3">
+                <div>
+                  <div className="text-4xl font-semibold tracking-tight tabular-nums">
+                    {time}
+                  </div>
+                  <div className="mt-1 text-sm opacity-85">
+                    {date}
+                  </div>
+                </div>
+                <div className="rounded-2xl bg-white/12 px-4 py-3 text-right">
+                  <div className="text-[11px] uppercase tracking-[0.12em] opacity-75">
+                    Phiếu tuần
+                  </div>
+                  <div className="mt-1 text-sm font-semibold">
+                    {latestWeek ? `Tuần ${latestWeek.week_number}` : "Đang tải"}
+                  </div>
+                </div>
               </div>
-
-              <div className="text-sm opacity-90">
-                {date}
+            ) : (
+              <div className="mt-5 grid gap-3">
+                <div className="h-12 w-36 rounded-2xl bg-white/15 animate-pulse" />
+                <div className="h-4 w-28 rounded-full bg-white/15 animate-pulse" />
               </div>
-
-            </div>
-
+            )}
           </div>
-
         </div>
 
-
-        {/* Week info */}
-
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="rounded-[28px] bg-white p-5 shadow-sm ring-1 ring-blue-50">
           <div className="text-sm text-gray-600">Chọn tuần</div>
-          <div className="mt-2 flex gap-2">
+          <div className="mt-3 flex gap-2 overflow-x-auto pb-1 [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             <button
-              onClick={() => currentWeekId && setWeekId(currentWeekId)}
-              className={`rounded-2xl px-4 py-2 text-sm font-semibold shadow-sm ${
-                weekId === currentWeekId
+              onClick={() => latestWeek?.id && setWeekId(latestWeek.id)}
+              className={`min-h-12 shrink-0 rounded-2xl px-4 py-3 text-sm font-semibold shadow-sm transition active:scale-[0.98] ${
+                weekId === latestWeek?.id
                   ? "bg-[#2e77df] text-white"
                   : "bg-white text-gray-900 ring-1 ring-blue-50 hover:bg-gray-50"
               }`}
             >
-              {weekLabelById(currentWeekId)}
+              {latestWeek ? `Tuần ${latestWeek.week_number}` : "Tuần ?"}
             </button>
             {prevWeekId && (
               <button
                 onClick={() => setWeekId(prevWeekId)}
-                className={`rounded-2xl px-4 py-2 text-sm font-semibold shadow-sm ${
+                className={`min-h-12 shrink-0 rounded-2xl px-4 py-3 text-sm font-semibold shadow-sm transition active:scale-[0.98] ${
                   weekId === prevWeekId
                     ? "bg-[#2e77df] text-white"
                     : "bg-white text-gray-900 ring-1 ring-blue-50 hover:bg-gray-50"
@@ -300,22 +343,24 @@ export default function CoDoDashboard(){
           </div>
           {week ? (
             <>
-              <div className="mt-3 text-xl font-semibold text-[#2e77df]">
+              <div className="mt-4 text-xl font-semibold text-[#2e77df]">
                 Tuần {week.week_number}
               </div>
               <div className="mt-1 text-sm text-gray-500">
                 {formatDate(week.start_date)} - {formatDate(week.end_date)}
               </div>
             </>
+          ) : !dashboardReady ? (
+            <div className="mt-4 space-y-2">
+              <div className="h-5 w-32 rounded-full bg-slate-100 animate-pulse" />
+              <div className="h-4 w-48 rounded-full bg-slate-100 animate-pulse" />
+            </div>
           ) : (
             <div className="mt-2 text-sm text-gray-600">Chưa có dữ liệu tuần.</div>
           )}
         </div>
 
-        {/* Duty */}
-
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
-
+        <div className="rounded-[28px] bg-white p-5 shadow-sm ring-1 ring-blue-50">
           <div className="text-sm text-gray-600">
             Lớp trực
           </div>
@@ -329,25 +374,19 @@ export default function CoDoDashboard(){
               Chưa có lịch trực cho lớp bạn trong tuần đang xem.
             </div>
           )}
-
         </div>
 
-        {/* Actions */}
-
-        <div className="space-y-3">
-
+        <div className="sticky bottom-[calc(env(safe-area-inset-bottom)+0.75rem)] z-30">
           <button
             onClick={startDutyNow}
             disabled={!dutyClassCurrent}
-            className="block w-full rounded-2xl bg-[#2e77df] py-4 text-center text-[15px] font-semibold text-white shadow-sm transition hover:bg-[#1f5fc0] disabled:opacity-50"
+            className="block w-full min-h-14 rounded-[20px] bg-[#2e77df] px-4 py-4 text-center text-[15px] font-semibold text-white shadow-[0_12px_28px_rgba(46,119,223,0.24)] transition hover:bg-[#1f5fc0] active:scale-[0.98] disabled:opacity-50"
           >
             Bắt đầu trực
           </button>
-
         </div>
 
-        {/* My week sessions */}
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="rounded-[28px] bg-white p-5 shadow-sm ring-1 ring-blue-50">
           <div className="flex items-center gap-3">
             <div className="text-sm font-semibold text-gray-900">
               Phiếu trực trong tuần
@@ -357,17 +396,17 @@ export default function CoDoDashboard(){
             </div>
           </div>
 
-          {myWeekSessions.length===0 ? (
+          {myWeekSessions.length === 0 ? (
             <div className="mt-3 text-sm text-gray-600">
               Chưa có phiếu trực trong tuần đang xem.
             </div>
           ) : (
             <div className="mt-3 space-y-2">
-              {myWeekSessions.map((s:any)=>(
+              {myWeekSessions.map((s: any) => (
                 <button
                   key={s.id}
-                  onClick={()=>openDetail(s.id)}
-                  className="w-full rounded-2xl border border-blue-100 bg-white px-4 py-3 text-left shadow-sm hover:bg-slate-50 transition"
+                  onClick={() => void openDetail(s.id)}
+                  className="w-full rounded-2xl border border-blue-100 bg-white px-4 py-3 text-left shadow-sm transition hover:bg-slate-50 active:scale-[0.99]"
                 >
                   <div className="flex items-start gap-3">
                     <div className="min-w-0 flex-1">
@@ -398,11 +437,11 @@ export default function CoDoDashboard(){
                       </div>
                     </div>
                     <div className="shrink-0">
-                      {s.status==="signed" ? (
+                      {s.status === "signed" ? (
                         <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-700">
                           Đã ký
                         </span>
-                      ):(
+                      ) : (
                         <span className="rounded-full bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-700">
                           Nháp
                         </span>
@@ -415,11 +454,11 @@ export default function CoDoDashboard(){
           )}
         </div>
 
-        {detailId!=null && (
+        {detailId != null && (
           <div className="fixed inset-0 z-50">
             <div
               className="absolute inset-0 bg-black/50"
-              onClick={()=>{
+              onClick={() => {
                 setDetailId(null)
                 setDetail(null)
               }}
@@ -431,7 +470,7 @@ export default function CoDoDashboard(){
                 </div>
                 <button
                   className="ml-auto rounded-full bg-gray-100 px-3 py-1 text-xs font-semibold text-gray-700"
-                  onClick={()=>{
+                  onClick={() => {
                     setDetailId(null)
                     setDetail(null)
                   }}
@@ -488,7 +527,7 @@ export default function CoDoDashboard(){
                     </div>
                     <div className="mt-3 flex gap-2">
                       <button
-                        onClick={()=>editSession(detail.session.id)}
+                        onClick={() => editSession(detail.session.id)}
                         className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white shadow-sm"
                       >
                         Chỉnh sửa / Ký lại
@@ -497,21 +536,21 @@ export default function CoDoDashboard(){
                   </div>
 
                   <div className="overflow-hidden rounded-2xl ring-1 ring-blue-100 bg-slate-50">
-                    {detail.session.signature_photo_path ? (
-                      <img src={detail.session.signature_photo_path} className="w-full" />
+                    {detail.session.signature_svg ? (
+                      <SignatureDisplay svg={detail.session.signature_svg} />
                     ) : (
                       <div className="h-40 flex items-center justify-center text-sm text-gray-500">
-                        Chưa có ảnh ký
+                        {detail.session.confirmation_method === "legacy_photo" ? "Đã xác nhận bằng ảnh chụp khuôn mặt" : detail.session.confirmation_method === "admin_override" ? "Admin override" : "Chưa có chữ ký"}
                       </div>
                     )}
                   </div>
 
                   <div className="space-y-2">
                     <div className="text-sm font-semibold text-gray-900">Vi phạm</div>
-                    {detail.violations.length===0 ? (
+                    {detail.violations.length === 0 ? (
                       <div className="text-sm text-gray-600">Không có vi phạm.</div>
                     ) : (
-                      detail.violations.map((v:any)=>(
+                      detail.violations.map((v: any) => (
                         <div key={v.id} className="rounded-2xl border border-blue-100 bg-white px-4 py-3">
                           <div className="text-[15px] font-semibold text-gray-900">{v.name}</div>
                           <div className="mt-0.5 text-xs text-gray-500">{v.category} | x{v.quantity} ({v.score_delta})</div>
@@ -522,17 +561,12 @@ export default function CoDoDashboard(){
                   </div>
                 </div>
               )}
-
             </div>
           </div>
         )}
-
       </div>
 
-      <Footer/>
-
+      <Footer />
     </div>
-
   )
-
 }

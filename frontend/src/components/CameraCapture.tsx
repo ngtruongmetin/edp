@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react"
 
 type Props = {
-  value: string | null
-  onChange: (pngDataUrl: string | null) => void
+  value: File | null
+  onChange: (file: File | null) => void
 }
 
 export default function CameraCapture({ value, onChange }: Props) {
@@ -11,6 +11,7 @@ export default function CameraCapture({ value, onChange }: Props) {
 
   const [active, setActive] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null)
 
   async function start() {
     setError(null)
@@ -42,25 +43,21 @@ export default function CameraCapture({ value, onChange }: Props) {
     streamRef.current = null
     setActive(false)
   }
-    function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
-      const file = e.target.files?.[0]
-      if (!file) return
 
-      stop() // tắt camera nếu đang bật
+  function handleFile(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0]
+    if (!file) return
 
-      const reader = new FileReader()
-      reader.onload = () => {
-        onChange(reader.result as string)
-      }
-      reader.readAsDataURL(file)
-    }
-    function capture() {
+    stop()
+    onChange(file)
+  }
+
+  function capture() {
     const v = videoRef.current
     if (!v) return
 
     const w = v.videoWidth || 1280
     const h = v.videoHeight || 720
-
     const maxW = 1280
     const scale = w > maxW ? maxW / w : 1
     const cw = Math.max(1, Math.round(w * scale))
@@ -73,11 +70,26 @@ export default function CameraCapture({ value, onChange }: Props) {
     if (!ctx) return
 
     ctx.drawImage(v, 0, 0, cw, ch)
-    const png = canvas.toDataURL("image/jpeg", 0.8)
-    onChange(png)
+    canvas.toBlob((blob) => {
+      if (!blob) {
+        setError("Không thể tạo ảnh xác nhận")
+        return
+      }
+      onChange(new File([blob], `duty-signature-${Date.now()}.jpg`, { type: "image/jpeg" }))
+    }, "image/jpeg", 0.8)
   }
 
-  // Ensure video is hooked back up when switching from "captured image" to preview.
+  useEffect(() => {
+    if (!value) {
+      setPreviewUrl(null)
+      return
+    }
+
+    const nextPreviewUrl = URL.createObjectURL(value)
+    setPreviewUrl(nextPreviewUrl)
+    return () => URL.revokeObjectURL(nextPreviewUrl)
+  }, [value])
+
   useEffect(() => {
     const v = videoRef.current
     const s = streamRef.current
@@ -91,7 +103,6 @@ export default function CameraCapture({ value, onChange }: Props) {
 
   useEffect(() => {
     return () => stop()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   return (
@@ -100,20 +111,20 @@ export default function CameraCapture({ value, onChange }: Props) {
         <div className="relative">
           <video
             ref={videoRef}
-            className={`w-full ${active ? "block" : "hidden"}`}
+            className={`aspect-[4/3] w-full object-cover ${active ? "block" : "hidden"}`}
             playsInline
             muted
           />
 
           {!active && (
-            <div className="h-44 flex items-center justify-center text-sm text-gray-500">
+            <div className="flex aspect-[4/3] items-center justify-center text-sm text-gray-500">
               Camera chưa bật
             </div>
           )}
 
-          {value ? (
+          {previewUrl ? (
             <img
-              src={value}
+              src={previewUrl}
               alt="capture"
               className="absolute inset-0 h-full w-full object-cover"
             />
@@ -128,7 +139,7 @@ export default function CameraCapture({ value, onChange }: Props) {
           <button
             type="button"
             onClick={start}
-            className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white shadow-sm"
+            className="min-h-14 rounded-2xl bg-[#2e77df] px-4 py-3 text-[15px] font-semibold text-white shadow-sm transition active:scale-[0.98]"
           >
             Bật camera
           </button>
@@ -137,14 +148,14 @@ export default function CameraCapture({ value, onChange }: Props) {
             <button
               type="button"
               onClick={capture}
-              className="rounded-2xl bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm"
+              className="min-h-14 rounded-2xl bg-emerald-600 px-4 py-3 text-[15px] font-semibold text-white shadow-sm transition active:scale-[0.98]"
             >
               Chụp ảnh
             </button>
             <button
               type="button"
               onClick={stop}
-              className="rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50"
+              className="min-h-14 rounded-2xl bg-white px-4 py-3 text-[15px] font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50 transition active:scale-[0.98]"
             >
               Tắt camera
             </button>
@@ -156,7 +167,6 @@ export default function CameraCapture({ value, onChange }: Props) {
             type="button"
             onClick={async () => {
               onChange(null)
-              // If camera is already active, just resume preview. If not, start it.
               if (streamRef.current && videoRef.current) {
                 videoRef.current.srcObject = streamRef.current
                 await videoRef.current.play().catch(() => {})
@@ -164,25 +174,26 @@ export default function CameraCapture({ value, onChange }: Props) {
               }
               if (!active) await start()
             }}
-            className="rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50"
+            className="min-h-14 rounded-2xl bg-white px-4 py-3 text-[15px] font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50 transition active:scale-[0.98]"
           >
             Chụp lại
           </button>
         ) : null}
-          <label className="rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50 cursor-pointer">
-            Chọn ảnh từ Album
-            <input
-              type="file"
-              accept="image/*"
-              onChange={handleFile}
-              className="hidden"
-            /> 
-          </label>
-      </div>
-      <div className="text-xs text-gray-500 mt-1">
-        Nếu không chụp ảnh được, hãy chọn ảnh từ Album.
+
+        <label className="min-h-14 cursor-pointer rounded-2xl bg-white px-4 py-3 text-[15px] font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50 transition active:scale-[0.98]">
+          Chọn ảnh từ Album
+          <input
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            onChange={handleFile}
+            className="hidden"
+          />
+        </label>
       </div>
 
+      <div className="mt-1 text-xs text-gray-500">
+        Nếu không chụp ảnh được, hãy chọn ảnh từ Album.
+      </div>
     </div>
   )
 }

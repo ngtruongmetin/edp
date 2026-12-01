@@ -1,4 +1,7 @@
-import { useState, useRef, useEffect } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
+
+import SelectorBackdrop from "./SelectorBackdrop"
+import { useDismissibleSelector } from "../utils/useDismissibleSelector"
 
 type ClassType = {
   id: number
@@ -16,6 +19,8 @@ export default function ClassSelector({ classes, value, onChange }: Props) {
   const [open, setOpen] = useState(false)
   const [index, setIndex] = useState(0)
 
+  const close = useCallback(() => setOpen(false), [])
+  const rootRef = useDismissibleSelector(open, close)
   const listRef = useRef<HTMLDivElement>(null)
 
   const filtered = classes.filter((c) =>
@@ -55,28 +60,34 @@ export default function ClassSelector({ classes, value, onChange }: Props) {
       if (c) {
         onChange(c.name)
         setQuery("")
-        setOpen(false)
+        close()
       }
     }
 
     if (e.key === "Escape") {
       e.preventDefault()
-      setOpen(false)
+      close()
     }
   }
 
   return (
-    <div className="relative">
+    <div ref={rootRef} className={`relative ${open ? "z-50" : ""}`}>
+      {open && <SelectorBackdrop onClose={close} />}
       <input
-        className="w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-[15px] shadow-sm outline-none transition placeholder:text-slate-400 focus:border-[#2e77df] focus:ring-2 focus:ring-blue-100"
+        className="edp-input w-full rounded-2xl border border-slate-200 bg-white px-4 py-3 text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-[#2e77df] focus:ring-2 focus:ring-blue-100"
         placeholder="Tìm hoặc chọn lớp"
         value={value || query}
-        onFocus={() => setOpen(true)}
+        onClick={(e) => {
+          setIndex(0)
+          setOpen(true)
+          e.currentTarget.scrollIntoView({ block: "center", behavior: "smooth" })
+        }}
         onKeyDown={handleKey}
         onChange={(e) => {
           setQuery(e.target.value)
           setIndex(0)
           onChange("")
+          setOpen(true)
         }}
       />
 
@@ -95,14 +106,14 @@ export default function ClassSelector({ classes, value, onChange }: Props) {
                 <button
                   type="button"
                   key={c.id}
-                  className={`w-full px-4 py-3 text-left transition ${
+                  className={`min-h-12 w-full px-4 py-3 text-left transition ${
                     i === index ? "bg-blue-50" : "hover:bg-slate-50"
                   }`}
                   onMouseEnter={() => setIndex(i)}
                   onClick={() => {
                     onChange(c.name)
                     setQuery("")
-                    setOpen(false)
+                    close()
                   }}
                 >
                   <div className="text-[15px] font-medium text-slate-900">{c.name}</div>

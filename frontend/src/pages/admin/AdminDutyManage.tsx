@@ -4,7 +4,11 @@ import { api } from "../../api/api"
 
 import Navbar from "../../components/Navbar"
 import Footer from "../../components/Footer"
-import { formatDutyStatus, formatRevisionAction } from "../../utils/dutyFormat"
+import DutyEvidencePanel from "../../components/DutyEvidencePanel"
+import SignatureDisplay from "../../components/SignatureDisplay"
+import RuleSelector from "../../components/RuleSelector"
+import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from "../../utils/dutyFormat"
+import { effectiveViolationScore, violationQuantityLabel } from "../../utils/dutyViolations"
 import { localISODate } from "../../utils/dateLocal"
 import { usePageTitle } from "../../utils/usePageTitle"
 
@@ -13,6 +17,8 @@ type Week = {
   week_number: number
   start_date: string
   end_date: string
+  start_datetime?: string
+  end_datetime?: string
 }
 
 type SessionRow = {
@@ -23,6 +29,8 @@ type SessionRow = {
   status: string
   signed_at: string | null
   signature_photo_path: string | null
+  signature_svg?: string | null
+  confirmation_method?: string | null
   violation_score: number
   bonus_points: number
   total_score: number
@@ -48,6 +56,9 @@ export default function AdminDutyManage() {
   const [uploadGrade, setUploadGrade] = useState("10")
   const [uploadFiles, setUploadFiles] = useState<File[]>([])
   const [uploading, setUploading] = useState(false)
+  const [reconcilingWeeklyBonus, setReconcilingWeeklyBonus] = useState(false)
+  const [deletingGradebook, setDeletingGradebook] = useState<string | null>(null)
+  const [useElectronicGradebook, setUseElectronicGradebook] = useState(true)
   const [uploadStatus, setUploadStatus] = useState<Record<
     string,
     { upload_count: number; last_uploaded: string | null }
@@ -85,8 +96,6 @@ export default function AdminDutyManage() {
   const [editViolationQty, setEditViolationQty] = useState(1)
   const [editViolationNote, setEditViolationNote] = useState("")
   const [violationSaving, setViolationSaving] = useState(false)
-
-  const today = useMemo(() => localISODate(new Date()), [])
 
   useEffect(() => {
     boot()
@@ -133,11 +142,19 @@ export default function AdminDutyManage() {
   async function boot() {
     setLoading(true)
     try {
+      const settings = await api.get("/system-settings")
+      setUseElectronicGradebook(settings.data?.settings?.use_electronic_gradebook?.value !== "0")
+
       const w = await api.get("/schedule/admin")
       const weekList: Week[] = w.data || []
       setWeeks(weekList)
 
-      const current = weekList.find((x) => x.start_date <= today && x.end_date >= today)
+      const now = new Date()
+      const current = weekList.find((x) => {
+        const start = new Date((x.start_datetime || `${x.start_date}T00:00:00`).replace(" ", "T"))
+        const end = new Date((x.end_datetime || `${x.end_date}T23:59:59`).replace(" ", "T"))
+        return start <= now && now <= end
+      })
       const defaultWeekId = current?.id ?? (weekList.length ? weekList[0].id : null)
       setWeekId(defaultWeekId)
 
@@ -183,17 +200,39 @@ export default function AdminDutyManage() {
     }
   }
 
+  async function clearGradebook(gradeToDelete: string) {
+    if (!weekId) return
+    if (!confirm(`Xóa toàn bộ sổ đầu bài và điểm sổ đầu bài của khối ${gradeToDelete} trong tuần này? Các phiếu trực và vi phạm sẽ được giữ lại.`)) {
+      return
+    }
+
+    setDeletingGradebook(gradeToDelete)
+    try {
+      const res = await api.delete(`/bonus/admin/week/${weekId}/grade/${gradeToDelete}`)
+      const deleted = res.data?.deleted || {}
+      alert(
+        `Đã xóa sổ đầu bài khối ${gradeToDelete}: ${Number(deleted.daily_bonus || 0)} điểm ngày, ${Number(deleted.weekly_bonus || 0)} thưởng tuần và ${Number(deleted.upload_markers || 0)} lượt upload.`,
+      )
+      setMissingLogs([])
+      await Promise.all([loadUploadStatus(weekId), load(weekId, date, grade)])
+    } catch (err: any) {
+      alert(err?.response?.data?.error || "Không thể xóa sổ đầu bài")
+    } finally {
+      setDeletingGradebook(null)
+    }
+  }
+
   async function load(id: number, d: string, g: string) {
     setLoading(true)
     try {
-      const res = await api.get("/duty/admin/query", {
-        params: {
-          week_id: id,
-          date: d || undefined,
-          grade: g || undefined,
-        },
+      const res = await api.get(`/duty/admin/week/${id}`)
+      const rows: SessionRow[] = res.data.sessions || []
+      const filtered = rows.filter((s) => {
+        if (d && s.date !== d) return false
+        if (g && parseClassName(String(s.red_class || "")).g !== Number(g)) return false
+        return true
       })
-      setSessions(res.data.sessions || [])
+      setSessions(filtered)
     } finally {
       setLoading(false)
     }
@@ -212,7 +251,9 @@ export default function AdminDutyManage() {
     try {
       const res = await api.get("/rules/admin")
       setRules(res.data || [])
-    } catch {}
+    } catch {
+      // The rules panel remains empty when the request is unavailable.
+    }
   }
 
   function arrayBufferToBase64(buf: ArrayBuffer) {
@@ -227,10 +268,10 @@ export default function AdminDutyManage() {
 
   async function adminSignSession(id: number) {
     if (!adminSignPassword.trim()) {
-      alert("Vui lòng nhập mật khẩu admin")
+      alert("Vui lòng nhập mật khẩu quản trị")
       return
     }
-    if (!confirm("Ký phiếu này bằng quyền Admin?")) return
+    if (!confirm("Ký phiếu này bằng quyền quản trị?")) return
 
     setAdminSigning(true)
     try {
@@ -243,7 +284,7 @@ export default function AdminDutyManage() {
     } catch (err: any) {
       const msg =
         err?.response?.data?.error === "Invalid password"
-          ? "Mật khẩu admin không đúng"
+          ? "Mật khẩu quản trị không đúng"
           : err?.response?.data?.error || "Không thể ký"
       alert(msg)
     } finally {
@@ -357,7 +398,11 @@ export default function AdminDutyManage() {
         if (Array.isArray(res.data?.missing_logs)) {
           allMissing.push(...res.data.missing_logs)
         }
-        const msg = `Đã xử lý ${res.data.processed_files} file, áp dụng ${res.data.applied_days} ngày`
+        const reconciliation = res.data?.weekly_bonus_reconciliation
+        const bonusResult = reconciliation
+          ? `; thưởng tuần: cộng ${Number(reconciliation.applied || 0)}, đã có ${Number(reconciliation.already_applied || 0)}, thu hồi ${Number(reconciliation.removed || 0)}`
+          : ""
+        const msg = `Đã xử lý ${res.data.processed_files} file, áp dụng ${res.data.applied_days} ngày${bonusResult}`
         alert(msg)
       }
       setUploadFiles([])
@@ -368,6 +413,27 @@ export default function AdminDutyManage() {
       alert(msg)
     } finally {
       setUploading(false)
+    }
+  }
+
+  async function reconcileWeeklyBonuses() {
+    if (!weekId) return
+    if (!confirm("Kiểm tra và đồng bộ thưởng sổ đầu bài cho toàn bộ lớp trong tuần này?")) {
+      return
+    }
+
+    setReconcilingWeeklyBonus(true)
+    try {
+      const res = await api.post(`/bonus/admin/week/${weekId}/reconcile-weekly-bonuses`)
+      const result = res.data?.reconciliation || {}
+      alert(
+        `Đã kiểm tra ${Number(result.checked || 0)} lớp: đủ điều kiện ${Number(result.eligible || 0)}, cộng mới ${Number(result.applied || 0)}, đã có ${Number(result.already_applied || 0)}, thu hồi ${Number(result.removed || 0)}, giữ thưởng thủ công ${Number(result.skipped_manual || 0)}.`,
+      )
+      await Promise.all([load(weekId, date, grade), loadSummary(weekId)])
+    } catch (err: any) {
+      alert(err?.response?.data?.error || "Không thể kiểm tra thưởng tuần")
+    } finally {
+      setReconcilingWeeklyBonus(false)
     }
   }
 
@@ -413,6 +479,27 @@ export default function AdminDutyManage() {
       })
   }
 
+  async function downloadSdbTemplate() {
+    try {
+      const res = await api.get("/bonus/admin/so-dau-bai/template", {
+        responseType: "blob",
+      })
+      const blob = new Blob([res.data], {
+        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement("a")
+      a.href = url
+      a.download = "template_so_dau_bai.xlsx"
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+    } catch (err: any) {
+      alert(err?.response?.data?.error || "Không tải được file mẫu")
+    }
+  }
+
   async function saveBonusPeriods() {
     if (!detail?.session) return
     const valid = bonusPeriods.filter((p) => Number.isFinite(p.score))
@@ -444,7 +531,7 @@ export default function AdminDutyManage() {
   }
   async function closeWeek() {
     if (!weekId) return
-    if (missingGrades.length > 0) {
+    if (useElectronicGradebook && missingGrades.length > 0) {
       alert(`Chưa upload sổ đầu bài cho khối ${missingGrades.join(", ")}`)
       return
     }
@@ -485,7 +572,7 @@ export default function AdminDutyManage() {
   const missingGrades = ["10", "11", "12"].filter(
     (g) => !(uploadStatus[g]?.upload_count > 0),
   )
-  const canCloseWeek = !!weekId && missingGrades.length === 0
+  const canCloseWeek = !!weekId && (!useElectronicGradebook || missingGrades.length === 0)
 
   function enumerateWeekDays(w: Week | null) {
     if (!w?.start_date || !w?.end_date) return []
@@ -626,20 +713,25 @@ export default function AdminDutyManage() {
     clearSelected()
   }
 
+  const selectedNewViolationRule = newViolationRule
+    ? rules.find((rule) => Number(rule.id) === Number(newViolationRule))
+    : null
+  const newViolationScore = Number(selectedNewViolationRule?.score_delta || 0) * newViolationQty
+
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div className="min-h-screen flex flex-col bg-[radial-gradient(circle_at_top,#edf5ff_0%,#f8fbff_34%,#f3f6fb_100%)]">
       <Navbar />
 
       <div className="flex-1 max-w-6xl mx-auto w-full px-4 pt-6 pb-10 space-y-5">
         <div className="text-sm text-gray-500 flex items-center gap-2">
           <Link to="/admin/dashboard" className="hover:text-[#2e77df]">
-            Dashboard
+            Bảng điều khiển
           </Link>
           <span>/</span>
           <span className="font-medium text-gray-700">Quản lý phiếu trực</span>
         </div>
 
-        <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+        <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
           <div className="flex flex-col lg:flex-row lg:items-end gap-4">
             <div className="min-w-0">
               <div className="text-xl font-semibold text-gray-900">Phiếu trực</div>
@@ -708,10 +800,19 @@ export default function AdminDutyManage() {
           </div>
 
           <div className="mt-4 rounded-2xl bg-slate-50 p-4">
-            <div className="text-sm font-semibold text-gray-900">
-              Upload sổ đầu bài theo khối (file .zip)
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="text-sm font-semibold text-gray-900">
+                Upload sổ đầu bài theo khối (file .zip)
+              </div>
+              <button
+                onClick={() => void reconcileWeeklyBonuses()}
+                disabled={reconcilingWeeklyBonus || !weekId || !!closedAt}
+                className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {reconcilingWeeklyBonus ? "Đang kiểm tra..." : "Kiểm tra thưởng tuần"}
+              </button>
             </div>
-            <div className="mt-2 grid grid-cols-1 lg:grid-cols-[140px_1fr_160px] gap-3">
+            <div className="mt-2 grid grid-cols-1 lg:grid-cols-[140px_1fr_160px_160px] gap-3">
               <select
                 value={uploadGrade}
                 onChange={(e) => setUploadGrade(e.target.value)}
@@ -749,7 +850,13 @@ export default function AdminDutyManage() {
                 disabled={uploading || !weekId}
                 className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white shadow-sm disabled:opacity-50"
               >
-                {uploading ? "Đang upload..." : "Upload zip"}
+                {uploading ? "Đang tải lên..." : "Tải tệp zip"}
+              </button>
+              <button
+                onClick={() => void downloadSdbTemplate()}
+                className="rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50"
+              >
+                Tải file mẫu
               </button>
             </div>
 
@@ -772,6 +879,25 @@ export default function AdminDutyManage() {
                 <div className="text-[11px] text-gray-500">
                   Cần upload đủ 3 khối trước khi tổng kết tuần.
                 </div>
+              ) : null}
+            </div>
+
+            <div className="mt-4 border-t border-slate-200 pt-3">
+              <div className="mb-2 text-xs font-semibold text-gray-600">Xóa sổ đầu bài theo khối</div>
+              <div className="flex flex-wrap gap-2">
+                {(["10", "11", "12"] as const).map((g) => (
+                  <button
+                    key={g}
+                    onClick={() => void clearGradebook(g)}
+                    disabled={deletingGradebook !== null || !weekId || !!closedAt}
+                    className="rounded-2xl bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-700 ring-1 ring-red-200 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {deletingGradebook === g ? `Đang xóa khối ${g}...` : `Xóa sổ khối ${g}`}
+                  </button>
+                ))}
+              </div>
+              {closedAt ? (
+                <div className="mt-2 text-xs text-gray-500">Mở khóa tuần trước khi xóa.</div>
               ) : null}
             </div>
 
@@ -837,11 +963,11 @@ export default function AdminDutyManage() {
         </div>
 
         {loading ? (
-          <div className="rounded-3xl bg-white p-5 shadow-sm ring-1 ring-blue-50">
+          <div className="edp-glass-panel rounded-[32px] p-5 sm:p-6">
             <div className="text-sm text-gray-600">Đang tải dữ liệu...</div>
           </div>
         ) : (
-          <div className="rounded-3xl bg-white p-0 shadow-sm ring-1 ring-blue-50 overflow-hidden">
+          <div className="edp-glass-panel rounded-[32px] p-0 overflow-hidden">
             <div className="px-5 py-4 flex flex-wrap items-center gap-3">
               <div className="text-sm font-semibold text-gray-900">
                 {visibleSessions.length} phiếu
@@ -885,7 +1011,7 @@ export default function AdminDutyManage() {
                 type="password"
                 value={adminSignPassword}
                 onChange={(e) => setAdminSignPassword(e.target.value)}
-                placeholder="Mật khẩu admin"
+                placeholder="Mật khẩu quản trị"
                 className="h-8 rounded-full border border-blue-100 px-3 text-xs outline-none focus:border-[#2e77df]"
               />
               <button
@@ -967,8 +1093,12 @@ export default function AdminDutyManage() {
                               Nháp
                             </span>
                           )}
-                          {s.signature_photo_path ? (
-                            <span className="text-[11px] text-gray-500">Có ảnh</span>
+                          {s.signature_svg ? (
+                            <span className="text-[11px] text-gray-500">Đã ký tay</span>
+                          ) : s.confirmation_method === "legacy_photo" ? (
+                            <span className="text-[11px] text-gray-500">Ảnh chụp khuôn mặt</span>
+                          ) : s.confirmation_method === "admin_override" ? (
+                            <span className="text-[11px] text-gray-500">Admin</span>
                           ) : null}
                         </div>
                       </div>
@@ -1065,7 +1195,7 @@ export default function AdminDutyManage() {
                             )}
                           </td>
                           <td className="px-5 py-3 text-gray-600">
-                            {s.signature_photo_path ? "Có" : "Không"}
+                            {s.signature_svg ? "Ký tay" : s.confirmation_method === "legacy_photo" ? "Ảnh chụp khuôn mặt" : s.confirmation_method === "admin_override" ? "Admin" : "Không"}
                           </td>
                         </tr>
                       ))}
@@ -1125,14 +1255,14 @@ export default function AdminDutyManage() {
                     {detail.session.status !== "signed" ? (
                       <div className="mt-3 rounded-2xl bg-white p-3 ring-1 ring-blue-100">
                         <div className="text-xs font-semibold text-gray-700">
-                          Ký phụ (Admin)
+                          Ký phụ (Quản trị)
                         </div>
                         <div className="mt-2 flex gap-2">
                           <input
                             type="password"
                             value={adminSignPassword}
                             onChange={(e) => setAdminSignPassword(e.target.value)}
-                            placeholder="Mật khẩu admin"
+                            placeholder="Mật khẩu quản trị"
                             className="flex-1 rounded-xl border border-blue-100 px-3 py-2 text-sm outline-none focus:border-[#2e77df]"
                           />
                           <button
@@ -1144,7 +1274,7 @@ export default function AdminDutyManage() {
                           </button>
                         </div>
                         <div className="mt-1 text-[11px] text-gray-500">
-                          Không cần PIN. Hệ thống sẽ ghi lại lịch sử: Ký (Admin).
+                          Không cần PIN. Hệ thống sẽ ghi lại lịch sử: Ký (quản trị).
                         </div>
                       </div>
                     ) : null}
@@ -1153,7 +1283,7 @@ export default function AdminDutyManage() {
                   {(() => {
                     const vio = (detail.violations || []).reduce(
                       (sum: number, v: any) =>
-                        sum + Number(v.score_delta || 0) * Number(v.quantity || 0),
+                        sum + effectiveViolationScore(v),
                       0,
                     )
                     const bonus = Number(detail.session?.bonus_points || 0)
@@ -1196,7 +1326,7 @@ export default function AdminDutyManage() {
                   <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
                     <div className="flex items-center gap-2">
                       <div className="text-sm font-semibold text-gray-900">
-                        Sổ đầu bài (Admin)
+                        Sổ đầu bài (Quản trị)
                       </div>
                       <div className="ml-auto text-xs text-gray-500">
                         Tổng:{" "}
@@ -1263,51 +1393,101 @@ export default function AdminDutyManage() {
                     </div>
 
                     <div className="mt-1 text-[11px] text-gray-500">
-                      Không cộng tiết Giáo dục thể chất.
+                      Tạm thời vẫn tính tiết Giáo dục thể chất.
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <div className="text-sm font-semibold text-gray-900">Vi phạm</div>
-                    <div className="rounded-2xl border border-blue-100 bg-white px-4 py-3 space-y-2">
-                      <div className="grid grid-cols-1 md:grid-cols-[1fr_120px_1fr_120px] gap-2">
-                        <select
-                          value={newViolationRule}
-                          onChange={(e) =>
-                            setNewViolationRule(e.target.value ? Number(e.target.value) : "")
-                          }
-                          className="rounded-xl border border-blue-100 px-3 py-2 text-sm outline-none focus:border-[#2e77df]"
-                        >
-                          <option value="">Chọn lỗi</option>
-                          {rules.map((r: any) => (
-                            <option key={r.id} value={r.id}>
-                              {r.category} - {r.name} ({r.score_delta})
-                            </option>
-                          ))}
-                        </select>
-                        <input
-                          type="number"
-                          value={newViolationQty}
-                          onChange={(e) => setNewViolationQty(Number(e.target.value || 1))}
-                          className="rounded-xl border border-blue-100 px-3 py-2 text-sm outline-none focus:border-[#2e77df]"
-                          placeholder="Số lượng"
-                        />
-                        <input
-                          type="text"
+                  <div className="space-y-3">
+                    <div className="flex items-center gap-3">
+                      <div className="text-sm font-semibold text-gray-900">Vi phạm</div>
+                      <div className="h-px min-w-0 flex-1 bg-slate-200" />
+                    </div>
+
+                    <section className="rounded-2xl border border-slate-200 bg-slate-50/85 p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]">
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-semibold text-slate-900">Thêm lỗi vi phạm</h3>
+                        </div>
+                        {selectedNewViolationRule && (
+                          <span className={`rounded-lg px-2.5 py-1 text-xs font-semibold ${Number(selectedNewViolationRule.score_delta) < 0 ? "bg-rose-100 text-rose-700" : "bg-emerald-100 text-emerald-700"}`}>
+                            {Number(selectedNewViolationRule.score_delta) > 0 ? "+" : ""}{selectedNewViolationRule.score_delta} điểm / lần
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="mt-4 grid gap-4 sm:grid-cols-[minmax(0,1fr)_9.5rem]">
+                        <label className="block">
+                          <span className="text-xs font-semibold text-slate-700">Lỗi vi phạm</span>
+                          <div className="mt-2">
+                            <RuleSelector
+                              rules={rules}
+                              value={newViolationRule || null}
+                              onChange={(ruleId) => setNewViolationRule(ruleId ?? "")}
+                              placeholder="Tìm và chọn lỗi vi phạm"
+                            />
+                          </div>
+                        </label>
+
+                        <div>
+                          <span className="text-xs font-semibold text-slate-700">Số lượng</span>
+                          <div className="mt-2 flex min-h-14 items-center overflow-hidden rounded-2xl border border-blue-100 bg-white shadow-sm">
+                            <button
+                              type="button"
+                              onClick={() => setNewViolationQty((current) => Math.max(1, current - 1))}
+                              disabled={newViolationQty <= 1 || violationSaving}
+                              className="flex h-14 w-11 items-center justify-center border-r border-blue-100 text-lg font-semibold text-slate-600 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-40"
+                              aria-label="Giảm số lượng"
+                            >
+                              -
+                            </button>
+                            <input
+                              type="number"
+                              min={1}
+                              inputMode="numeric"
+                              value={newViolationQty}
+                              onChange={(event) => setNewViolationQty(Math.max(1, Number(event.target.value) || 1))}
+                              className="h-14 min-w-0 flex-1 border-0 bg-transparent px-1 text-center text-base font-semibold text-slate-900 outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                              aria-label="Số lượng vi phạm"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setNewViolationQty((current) => current + 1)}
+                              disabled={violationSaving}
+                              className="flex h-14 w-11 items-center justify-center border-l border-blue-100 text-lg font-semibold text-[#2e77df] transition hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-40"
+                              aria-label="Tăng số lượng"
+                            >
+                              +
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      <label className="mt-4 block">
+                        <span className="text-xs font-semibold text-slate-700">Ghi chú <span className="font-normal text-slate-400">(không bắt buộc)</span></span>
+                        <textarea
                           value={newViolationNote}
-                          onChange={(e) => setNewViolationNote(e.target.value)}
-                          className="rounded-xl border border-blue-100 px-3 py-2 text-sm outline-none focus:border-[#2e77df]"
-                          placeholder="Ghi chú (nếu có)"
+                          onChange={(event) => setNewViolationNote(event.target.value)}
+                          rows={2}
+                          maxLength={1000}
+                          placeholder="Ví dụ: Danh sách học sinh hoặc tình huống cần lưu ý"
+                          className="mt-2 w-full resize-y rounded-2xl border border-blue-100 bg-white px-4 py-3 text-sm text-slate-900 outline-none transition focus:border-[#2e77df] focus:ring-2 focus:ring-blue-100"
                         />
+                      </label>
+
+                      <div className="mt-4 flex flex-col gap-3 border-t border-slate-200 pt-4 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="rounded-xl bg-white px-3 py-2 text-sm text-slate-600 ring-1 ring-slate-200">
+                          Tác động điểm: <span className={`ml-1 font-semibold ${newViolationScore < 0 ? "text-rose-700" : newViolationScore > 0 ? "text-emerald-700" : "text-slate-500"}`}>{newViolationScore > 0 ? "+" : ""}{newViolationScore}</span>
+                        </div>
                         <button
+                          type="button"
                           onClick={addViolation}
-                          disabled={violationSaving}
-                          className="rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white shadow-sm disabled:opacity-50"
+                          disabled={violationSaving || !newViolationRule}
+                          className="min-h-11 rounded-2xl bg-[#2e77df] px-5 text-sm font-semibold text-white shadow-[0_8px_18px_rgba(46,119,223,0.22)] transition hover:bg-[#245fc0] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                          Thêm lỗi
+                          {violationSaving ? "Đang thêm..." : "Thêm vi phạm"}
                         </button>
                       </div>
-                    </div>
+                    </section>
                     {detail.violations.length === 0 ? (
                       <div className="text-sm text-gray-600">Không có vi phạm.</div>
                     ) : (
@@ -1375,7 +1555,7 @@ export default function AdminDutyManage() {
                                   {v.name}
                                 </div>
                                 <div className="mt-0.5 text-xs text-gray-500">
-                                  {v.category} | x{v.quantity} ({v.score_delta})
+                                  {v.category} | {violationQuantityLabel(v)} ({v.score_delta})
                                 </div>
                                 {v.note ? (
                                   <div className="mt-1 text-xs text-gray-600">
@@ -1406,14 +1586,16 @@ export default function AdminDutyManage() {
                   </div>
 
                   <div className="overflow-hidden rounded-2xl ring-1 ring-blue-100 bg-slate-50">
-                    {detail.session.signature_photo_path ? (
-                      <img src={detail.session.signature_photo_path} className="w-full" />
+                    {detail.session.signature_svg ? (
+                      <SignatureDisplay svg={detail.session.signature_svg} />
                     ) : (
                       <div className="h-40 flex items-center justify-center text-sm text-gray-500">
-                        Chưa có ảnh ký
+                        {detail.session.confirmation_method === "legacy_photo" ? "Đã xác nhận bằng ảnh chụp khuôn mặt" : detail.session.confirmation_method === "admin_override" ? "Admin override" : "Chưa có chữ ký"}
                       </div>
                     )}
                   </div>
+
+                  <DutyEvidencePanel sessionId={Number(detail.session.id)} readOnly />
 
                   <div className="space-y-2">
                     <div className="text-sm font-semibold text-gray-900">
@@ -1426,9 +1608,11 @@ export default function AdminDutyManage() {
                           className="rounded-2xl border border-blue-100 bg-white px-4 py-3"
                         >
                           <div className="text-xs text-gray-500">{r.created_at}</div>
+                          <div className="text-xs text-gray-500">{r.actor_role === "unknown" ? "Chưa xác định (log cũ)" : r.actor_role || "Hệ thống"}</div>
                           <div className="text-sm font-semibold text-gray-900">
                             {formatRevisionAction(r.action)}
                           </div>
+                          {formatRevisionDetails(r) && <div className="mt-1 text-xs text-gray-600">{formatRevisionDetails(r)}</div>}
                         </div>
                       ))
                     ) : (
@@ -1445,11 +1629,11 @@ export default function AdminDutyManage() {
                           className="rounded-2xl border border-blue-100 bg-white px-4 py-3"
                         >
                           <div className="text-xs text-gray-500">{s.signed_at}</div>
-                          {s.photo_path ? (
+                          {s.signature_svg ? (
                             <div className="mt-2 overflow-hidden rounded-2xl ring-1 ring-blue-100 bg-slate-50">
-                              <img src={s.photo_path} className="w-full" />
+                              <SignatureDisplay svg={s.signature_svg} />
                             </div>
-                          ) : null}
+                          ) : <div className="mt-2 text-xs text-gray-500">{s.confirmation_method === "legacy_photo" ? "Đã xác nhận bằng ảnh chụp khuôn mặt" : s.confirmation_method === "admin_override" ? "Admin override" : "Không có chữ ký"}</div>}
                         </div>
                       ))
                     ) : (

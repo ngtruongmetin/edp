@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react"
 import { Link } from "react-router-dom"
 import { api } from "../api/api"
+import { useAuth } from "../auth/AuthContext"
 import Footer from "../components/Footer"
 import Navbar from "../components/Navbar"
 import usePageTitle from "../utils/usePageTitle"
@@ -277,6 +278,7 @@ function HeroPreview({
 
 export default function Landing() {
   usePageTitle("EduDiscipline Platform")
+  const { user, loading } = useAuth()
 
   const [preview, setPreview] = useState<PreviewState>({
     dutySessions: 0,
@@ -285,10 +287,10 @@ export default function Landing() {
   const [panel, setPanel] = useState<Panel>("dashboard")
   const [competition, setCompetition] = useState<LandingCompetition | null>(null)
   const [competitionLoading, setCompetitionLoading] = useState(false)
-
   const activeDays = useMemo(() => getActiveDays(), [])
-
   useEffect(() => {
+    if (loading) return
+
     let active = true
 
     async function loadPreview() {
@@ -334,9 +336,11 @@ export default function Landing() {
     return () => {
       active = false
     }
-  }, [])
+  }, [loading, user])
 
   useEffect(() => {
+    if (loading) return
+
     let active = true
 
     async function loadCompetition() {
@@ -362,7 +366,7 @@ export default function Landing() {
     return () => {
       active = false
     }
-  }, [])
+  }, [loading, user])
 
   const features: Feature[] = [
     {
@@ -449,6 +453,17 @@ export default function Landing() {
     },
   ]
 
+  const dashboardPath =
+    user?.role === "admin"
+      ? "/admin/dashboard"
+      : user?.role === "gvcn"
+        ? "/gvcn/dashboard"
+        : user?.role === "ban_can_su"
+          ? "/ban_can_su/dashboard"
+          : user?.role === "co_do"
+            ? "/co_do/dashboard"
+            : "/"
+
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
       <Navbar />
@@ -472,10 +487,10 @@ export default function Landing() {
 
             <div className="mt-8 flex flex-col gap-3 sm:flex-row">
               <Link
-                to="/login"
+                to={user ? dashboardPath : "/login"}
                 className="inline-flex w-full items-center justify-center rounded-2xl bg-[#2e77df] px-6 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-[#245fc0] sm:w-auto"
               >
-                Đăng nhập
+                {user ? "Truy cập dashboard" : "Đăng nhập"}
               </Link>
               <Link
                 to="/schedule"
