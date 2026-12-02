@@ -1,0 +1,10 @@
+node_modules
+assets
+.env
+*.local
+*.sql.gz
+*.log
+*.db
+*.sqlite*
+*.xlsx
+cookie.txt

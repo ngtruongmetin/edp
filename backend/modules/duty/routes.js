@@ -6058,5 +6058,34 @@ router.get(
   },
 )
 
+router.closeDemoWeek = async function (weekId) {
+  if (process.env.DEMO_MODE !== "true") throw new Error("Demo mode required")
+  const call = (fn, ...args) => new Promise((resolve, reject) => fn(...args, (err, value) => err ? reject(err) : resolve(value)))
+  await call(ensureGradebookUploadsForWeek, weekId)
+  const scores = await call(computeWeekScores, weekId)
+  await call(writeWeeklyScores, weekId, scores)
+  await db.query("INSERT INTO week_closings (week_id, closed_at) VALUES ($1,$2) ON CONFLICT (week_id) DO UPDATE SET closed_at=EXCLUDED.closed_at", [weekId, time.now()])
+  await db.query("UPDATE schedule_weeks SET status='summarized' WHERE id=$1", [weekId])
+}
+router.closeDemoPeriod = async function (kind, key, weekIds, childKeys = []) {
+  if (process.env.DEMO_MODE !== "true") throw new Error("Demo mode required")
+  const types = { month: ["month_key", "month_adjustments", "month_scores", "month_summaries"], semester: ["semester_key", "semester_adjustments", "semester_scores", "semester_summaries"], year: ["year_key", "year_adjustments", "year_scores", "year_summaries"] }
+  const [field, adjustments, scoresTable, summary] = types[kind] || []
+  if (!field || !weekIds.length) throw new Error("Invalid demo period")
+  const call = (fn, ...args) => new Promise((resolve, reject) => fn(...args, (err, value) => err ? reject(err) : resolve(value)))
+  if (await call(isPeriodClosed, summary, field, key)) return
+  await call(ensureAllWeeksClosed, weekIds)
+  if (kind === "semester") await call(ensureAllMonthsClosed, childKeys)
+  if (kind === "year") await call(ensureAllSemestersClosed, childKeys)
+  const adj = await call(loadAdjustments, adjustments, field, key)
+  const raw = await call(computePeriodFromWeeks, weekIds, adj)
+  await call(writePeriodScores, scoresTable, field, key, periodToRowsByGrade(kind === "month" ? toMonthRows(raw) : raw))
+  const now = time.now()
+  if (kind === "month") await call(upsertPeriodSummary, summary, field, key, weekIds, now)
+  else {
+    const childField = kind === "semester" ? "month_keys" : "semester_keys"
+    await db.query(`INSERT INTO ${summary} (${field}, week_ids, ${childField}, closed_at, created_at, updated_at) VALUES ($1,$2,$3,$4,$4,$4) ON CONFLICT (${field}) DO UPDATE SET week_ids=EXCLUDED.week_ids, ${childField}=EXCLUDED.${childField}, closed_at=EXCLUDED.closed_at, updated_at=EXCLUDED.updated_at`, [key, JSON.stringify(weekIds), JSON.stringify(childKeys), now])
+  }
+}
 module.exports = router
 

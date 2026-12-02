@@ -39,8 +39,10 @@ import { useAuth } from "./auth/AuthContext"
 import { Toaster } from "react-hot-toast"
 import PasskeyEnrollmentBanner from "./components/PasskeyEnrollmentBanner"
 import InstallPrompt from "./components/InstallPrompt"
+import { useSchool } from "./utils/school"
 
 export default function App(){
+  const school = useSchool()
   const { user, loading } = useAuth()
 
   console.log({
@@ -120,8 +122,8 @@ export default function App(){
 
       </Routes>
 
-      {user && <PasskeyEnrollmentBanner />}
-      <InstallPrompt />
+      {user && !school.demoMode && <PasskeyEnrollmentBanner />}
+      {!school.demoMode && <InstallPrompt />}
 
     </BrowserRouter>
 

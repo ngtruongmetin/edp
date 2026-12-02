@@ -93,7 +93,7 @@ export default function Passkeys() {
   }, [])
 
   useEffect(() => {
-    if (user && !isOffline) {
+    if (user && !user.demo_mode && !isOffline) {
       void loadPasskeys()
       return
     }
@@ -135,6 +135,7 @@ export default function Passkeys() {
   }
 
   if (!loading && !user) return <Navigate to="/login" replace />
+  if (user?.demo_mode) return <Navigate to="/account/settings" replace />
 
   const passkeyUnavailable = !supportsPasskeys()
 

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react"
 import toast from "react-hot-toast"
 
 import { api } from "../api/api"
+import { useAuth } from "../auth/AuthContext"
 import EvidenceFilePreviewModal, { type EvidencePreviewFile } from "./EvidenceFilePreviewModal"
 import ModalShell from "./ModalShell"
 import { getApiErrorMessage } from "../utils/getApiErrorMessage"
@@ -88,6 +89,8 @@ async function readFile(file: File): Promise<EvidenceFile> {
 }
 
 export default function AbsenceEvidencePanel({ week, disabled = false }: Props) {
+  const { user } = useAuth()
+  const [demoInfo, setDemoInfo] = useState(false)
   const [open, setOpen] = useState(false)
   const [studentName, setStudentName] = useState("")
   const [selectedDates, setSelectedDates] = useState<string[]>([])
@@ -128,6 +131,7 @@ export default function AbsenceEvidencePanel({ week, disabled = false }: Props) 
   }
 
   async function openPanel() {
+    if (user?.demo_mode) { setDemoInfo(true); return }
     if (!week || disabled) return
     setOpen(true)
     await loadHistory()
@@ -226,11 +230,13 @@ export default function AbsenceEvidencePanel({ week, disabled = false }: Props) 
       <button
         type="button"
         onClick={() => void openPanel()}
-        disabled={disabled}
+        disabled={disabled && !user?.demo_mode}
         className="min-h-12 w-full rounded-2xl bg-[#2e77df] px-4 py-3 text-[15px] font-semibold text-white shadow-[0_12px_24px_rgba(46,119,223,0.22)] transition hover:bg-[#245fc0] active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-60"
       >
         Minh chứng nghỉ học
       </button>
+
+      {demoInfo && <ModalShell onClose={() => setDemoInfo(false)} className="max-w-lg p-6"><h2 className="text-xl font-semibold">Minh chứng nghỉ học</h2><p className="mt-3 text-sm leading-6 text-slate-600">Đây là tính năng tùy biến cho từng trường. Hệ thống có thể kết nối dữ liệu điểm danh thông minh để hỗ trợ đối chiếu nghỉ có phép và xét thi đua phù hợp với quy định của trường.</p><a href="https://www.facebook.com/edpstartup" target="_blank" rel="noopener noreferrer" className="mt-5 inline-block rounded-xl bg-[#2e77df] px-4 py-3 font-semibold text-white">Liên hệ fanpage</a></ModalShell>}
 
       {open && (
         <ModalShell className="max-h-[calc(100dvh-2rem)] max-w-3xl overflow-y-auto p-5 sm:p-7" onClose={() => setOpen(false)}>

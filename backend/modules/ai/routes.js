@@ -142,7 +142,7 @@ router.post(
       if (err.aiUnavailable) {
         return res.status(err.status || 500).json({
           success: false,
-          message: err.publicMessage || "AI unavailable",
+          message: process.env.DEMO_MODE === "true" ? "Hệ thống đang quá tải do lưu lượng sử dụng, vui lòng thử lại sau." : err.publicMessage || "AI unavailable",
         })
       }
 

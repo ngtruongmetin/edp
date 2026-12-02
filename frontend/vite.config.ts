@@ -23,7 +23,7 @@ export default defineConfig(({ mode }) => {
           name: "EduDiscipline Platform",
           short_name: "EDP",
           description:
-            "Hệ thống quản lý thi đua cờ đỏ tại Trường THPT Nguyễn Trãi - Bình Dương.",
+            "Hệ thống quản lý thi đua và nề nếp trường học.",
           id: "/",
           start_url: "/",
           scope: "/",

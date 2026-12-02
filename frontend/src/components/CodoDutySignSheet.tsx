@@ -7,6 +7,7 @@ import { useDutyOffline } from "../offline/duty/DutyOfflineContext"
 import { offlinePinVerifier } from "../offline/duty/offlinePinVerifier"
 import { api } from "../api/api"
 import { getApiErrorDebugMessage } from "../utils/getApiErrorMessage"
+import { useAuth } from "../auth/AuthContext"
 
 type SignableDutySession = {
   id: number
@@ -30,6 +31,7 @@ export default function CodoDutySignSheet({
   onSigned,
 }: Props) {
   const { repository, syncNow } = useDutyOffline()
+  const { user } = useAuth()
   const [pin, setPin] = useState("")
   const [signatureSvg, setSignatureSvg] = useState("")
   const [signing, setSigning] = useState(false)
@@ -43,10 +45,11 @@ export default function CodoDutySignSheet({
       return
     }
 
+    if (user?.demo_mode) setPin("032026")
     window.setTimeout(() => {
       pinInputRef.current?.focus()
     }, 0)
-  }, [open])
+  }, [open, user?.demo_mode])
 
   if (!open || !session) {
     return null

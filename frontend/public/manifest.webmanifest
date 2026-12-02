@@ -1,7 +1,7 @@
 {
   "name": "EduDiscipline Platform",
   "short_name": "EDP",
-  "description": "Hệ thống quản lý thi đua cờ đỏ tại Trường THPT Nguyễn Trãi - Bình Dương.",
+  "description": "Hệ thống quản lý thi đua và nề nếp trường học.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

@@ -9,8 +9,10 @@ loadEnv()
 
 const initDb = require("./utils/init")
 const { startDutyAutoCreateScheduler } = require("./utils/dutyAutoCreate")
+const demoReset = require("./utils/demoReset")
 
 const app = express()
+app.use(demoReset.middleware)
 const isProduction = process.env.NODE_ENV === "production"
 const trustProxyEnabled = process.env.TRUST_PROXY === "true" || isProduction
 const trustProxyDepth = Number(process.env.TRUST_PROXY_DEPTH || (trustProxyEnabled ? 1 : 0))
@@ -43,8 +45,6 @@ app.use((req, res, next) => {
       protocol: req.protocol,
       forwardedProto: req.headers["x-forwarded-proto"],
       host: req.headers.host,
-      cookie: req.headers.cookie,
-      sessionId: req.sessionID,
     })
   }
   next()
@@ -98,6 +98,7 @@ const PORT = Number(process.env.PORT) || 3000
 async function start() {
   await initDb()
   startDutyAutoCreateScheduler({ repairOnStart: true })
+  demoReset.scheduleDemoReset()
 
   app.listen(PORT, () => {
     console.log("EDP running")

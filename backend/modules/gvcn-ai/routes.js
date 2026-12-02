@@ -24,7 +24,7 @@ router.post(
       console.error("[gvcn-ai/tasks]", error)
       res.status(error.status || 500).json({
         error: error.aiUnavailable
-          ? error.publicMessage || "AI unavailable"
+          ? (process.env.DEMO_MODE === "true" ? "Hệ thống đang quá tải do lưu lượng sử dụng, vui lòng thử lại sau." : error.publicMessage || "AI unavailable")
           : error.message || "Không thể phân tích dữ liệu nề nếp.",
       })
     }

@@ -85,6 +85,25 @@ function validateGeneralSettingsPayload(payload) {
 
   const normalized = {}
 
+  if ("school_name" in settings) {
+    const name = String(settings.school_name || "").trim()
+    if (!name || name.length > 150) {
+      const error = new Error("Tên trường phải có từ 1 đến 150 ký tự")
+      error.status = 400
+      throw error
+    }
+    normalized.school_name = name
+  }
+  if ("school_logo" in settings) {
+    const logo = String(settings.school_logo || "").trim()
+    if (logo && (!logo.startsWith("/assets/") || logo.startsWith("//") || logo.length > 500)) {
+      const error = new Error("Logo phải là đường dẫn trong /assets/")
+      error.status = 400
+      throw error
+    }
+    normalized.school_logo = logo
+  }
+
   if ("base_score" in settings) {
     const baseScore = toNumber(settings.base_score)
     if (!Number.isFinite(baseScore) || baseScore < 0) {
@@ -236,6 +255,19 @@ function validateAiSavePayload(payload) {
     temperature,
   }
 }
+
+router.get("/public", async (req, res) => {
+  try {
+    res.json({
+      schoolName: await SystemSettingService.get("school_name", process.env.DEMO_MODE === "true" ? "Trường THPT Demo" : "Trường THPT Nguyễn Trãi - Bình Dương"),
+      schoolLogo: await SystemSettingService.get("school_logo", "") || (process.env.DEMO_MODE === "true" ? "/demo-logo.svg" : "/logo.png"),
+      demoMode: process.env.DEMO_MODE === "true",
+      ...(process.env.DEMO_MODE === "true" ? { demoPin: process.env.DEMO_PUBLIC_PIN } : {}),
+    })
+  } catch (err) {
+    res.status(500).json({ error: "Không thể tải thông tin trường." })
+  }
+})
 
 router.get("/", requireLogin, requireRole(["admin"]), async (req, res) => {
   try {

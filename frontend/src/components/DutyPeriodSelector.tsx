@@ -104,7 +104,7 @@ export default function DutyPeriodSelector({
               <option value="">Tất cả tháng trong học kỳ</option>
               {months.map((month) => (
                 <option key={month.month_key} value={month.month_key}>
-                  {month.month_key}
+                  {month.month_key.replace(/^(\d{4})-(\d{2})$/, "$2/$1")}
                 </option>
               ))}
             </select>

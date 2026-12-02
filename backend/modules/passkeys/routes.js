@@ -13,6 +13,13 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1000
 const MAX_DEVICE_NAME_LENGTH = 100
 const TRANSPORTS = new Set(["ble", "cable", "hybrid", "internal", "nfc", "smart-card", "usb"])
 
+router.use((req, res, next) => {
+  if (process.env.DEMO_MODE === "true") {
+    return res.status(403).json({ error: "Passkey không khả dụng cho tài khoản demo công khai." })
+  }
+  next()
+})
+
 function isLocalhost(hostname) {
   return hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1"
 }
@@ -163,6 +170,7 @@ async function getPasskeyUser(sessionUser) {
 }
 
 async function getUserForPasskeyId(userId) {
+  if (process.env.DEMO_MODE === "true" && !String(userId || "").startsWith("admin:")) return null
   const adminMatch = /^admin:(\d+)$/.exec(String(userId || ""))
   if (adminMatch) {
     const result = await pool.query(`SELECT username FROM admins WHERE id = $1 LIMIT 1`, [Number(adminMatch[1])])

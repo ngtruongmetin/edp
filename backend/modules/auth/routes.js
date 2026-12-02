@@ -4,6 +4,19 @@ const db = require("../../db");
 
 const router = express.Router();
 
+const demoAttempts = new Map()
+router.use((req, res, next) => {
+    if (process.env.DEMO_MODE !== "true" || req.method !== "POST" || !["/login", "/admin/login"].includes(req.path)) return next()
+    const now = Date.now()
+    for (const [key, value] of demoAttempts) if (value.reset <= now) demoAttempts.delete(key)
+    const key = req.ip
+    const entry = demoAttempts.get(key) || { count: 0, reset: now + 15 * 60 * 1000 }
+    if (entry.count >= 30) return res.status(429).json({ error: "Quá nhiều lần đăng nhập. Vui lòng thử lại sau." })
+    entry.count++
+    demoAttempts.set(key, entry)
+    next()
+})
+
 /*
 CLASS LOGIN
 */
@@ -73,8 +86,8 @@ router.post("/login", (req, res) => {
                 res.json({
                     success: true,
                     role,
-                    password_changed: rolePasswordChanged === 1,
-                    needs_password_change: rolePasswordChanged !== 1,
+                    password_changed: process.env.DEMO_MODE === "true" || rolePasswordChanged === 1,
+                    needs_password_change: process.env.DEMO_MODE !== "true" && rolePasswordChanged !== 1,
                 });
             });;
         })
@@ -142,7 +155,7 @@ LOGOUT
 router.post("/logout", (req, res) => {
     req.session.destroy((err) => {
         if (err) return res.status(500).json({ error: err.message })
-        res.clearCookie("connect.sid", {
+        res.clearCookie(process.env.SESSION_COOKIE_NAME || "connect.sid", {
             httpOnly: true,
             sameSite: "lax",
             secure: process.env.NODE_ENV === "production",
@@ -165,7 +178,7 @@ router.get("/me", (req, res) => {
         return res.status(401).json({ error: "Not logged" });
     }
 
-    res.json(req.session.user);
+    res.json({ ...req.session.user, demo_mode: process.env.DEMO_MODE === "true" });
 
 });
 

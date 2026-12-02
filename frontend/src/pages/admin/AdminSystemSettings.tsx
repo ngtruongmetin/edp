@@ -141,6 +141,8 @@ export default function AdminSystemSettings() {
   const [modelOptions, setModelOptions] = useState<string[]>([])
   const [temperature, setTemperature] = useState("0")
   const [baseScore, setBaseScore] = useState("100")
+  const [schoolName, setSchoolName] = useState("")
+  const [schoolLogo, setSchoolLogo] = useState("")
   const [schoolYear, setSchoolYear] = useState("2026-2027")
   const [useElectronicGradebook, setUseElectronicGradebook] = useState("1")
   const [diaryScheduleBindingEnabled, setDiaryScheduleBindingEnabled] = useState("1")
@@ -203,6 +205,8 @@ export default function AdminSystemSettings() {
       ])
 
       setBaseScore(settingsRes.data.settings.base_score?.value || "100")
+      setSchoolName(settingsRes.data.settings.school_name?.value || "Trường THPT Nguyễn Trãi - Bình Dương")
+      setSchoolLogo(settingsRes.data.settings.school_logo?.value || "")
       setSchoolYear(settingsRes.data.settings.school_year?.value || "2026-2027")
       setUseElectronicGradebook(settingsRes.data.settings.use_electronic_gradebook?.value === "0" ? "0" : "1")
       setDiaryScheduleBindingEnabled(settingsRes.data.settings.diary_schedule_binding_enabled?.value === "0" ? "0" : "1")
@@ -400,6 +404,8 @@ export default function AdminSystemSettings() {
       }
       const res = await api.put<SettingsResponse>("/system-settings", {
         settings: {
+          school_name: schoolName,
+          school_logo: schoolLogo,
           base_score: Number(baseScore),
           school_year: schoolYear.trim(),
           use_electronic_gradebook: useElectronicGradebook,
@@ -528,6 +534,12 @@ export default function AdminSystemSettings() {
           </button>
         </div>
       </AdminSectionCard>
+
+      {activeTab === "competition" && !pageLoading && <AdminSectionCard className="space-y-4">
+        <h2 className="text-lg font-semibold">Thông tin trường</h2>
+        <label className="block space-y-2"><span>Tên trường</span><input className="w-full rounded-2xl border border-blue-100 px-4 py-3" value={schoolName} maxLength={150} onChange={event => setSchoolName(event.target.value)} /></label>
+        <label className="block space-y-2"><span>Đường dẫn logo trong /assets/ (để trống dùng logo mặc định)</span><input className="w-full rounded-2xl border border-blue-100 px-4 py-3" value={schoolLogo} onChange={event => setSchoolLogo(event.target.value)} /></label>
+      </AdminSectionCard>}
 
       {pageLoading ? (
         <AdminSectionCard className="text-sm text-slate-600">Đang tải cấu hình...</AdminSectionCard>

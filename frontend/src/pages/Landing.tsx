@@ -5,6 +5,7 @@ import { useAuth } from "../auth/AuthContext"
 import Footer from "../components/Footer"
 import Navbar from "../components/Navbar"
 import usePageTitle from "../utils/usePageTitle"
+import { useSchool } from "../utils/school"
 
 type ScheduleAssignment = {
   red_class: string
@@ -142,6 +143,7 @@ function HeroPreview({
   competition: LandingCompetition | null
   competitionLoading: boolean
 }) {
+  const school = useSchool()
   const animatedDutySessions = useCountUp(dutySessions)
   const animatedActiveDays = useCountUp(activeDays)
   const animatedWeekNumber = useCountUp(currentWeek?.week_number || 0)
@@ -175,13 +177,12 @@ function HeroPreview({
           <aside className="border-b border-slate-200 bg-slate-50/90 p-5 lg:border-b-0 lg:border-r">
             <div className="flex items-center gap-3">
               <img
-                src="/logo.png"
-                alt="Logo Trường THPT Nguyễn Trãi - Bình Dương"
+                src={school.schoolLogo}
+                alt={`Logo ${school.schoolName}`}
                 className="h-11 w-11 rounded-2xl border border-slate-200 bg-white object-cover"
               />
               <div className="min-w-0">
-                <div className="truncate text-sm font-semibold text-slate-900">THPT Nguyễn Trãi</div>
-                <div className="text-xs text-slate-500">Bình Dương</div>
+                <div className="truncate text-sm font-semibold text-slate-900">{school.schoolName}</div>
               </div>
             </div>
 
@@ -277,6 +278,7 @@ function HeroPreview({
 }
 
 export default function Landing() {
+  const school = useSchool()
   usePageTitle("EduDiscipline Platform")
   const { user, loading } = useAuth()
 
@@ -472,8 +474,8 @@ export default function Landing() {
         <section className="grid items-center gap-10 lg:grid-cols-[1.05fr_0.95fr]">
           <div className="max-w-xl edp-fade-up">
             <img
-              src="/logo.png"
-              alt="Logo Trường THPT Nguyễn Trãi - Bình Dương"
+              src={school.schoolLogo}
+              alt={`Logo ${school.schoolName}`}
               className="h-14 w-14 rounded-2xl border border-slate-200 bg-white object-cover shadow-sm"
             />
 
@@ -482,7 +484,7 @@ export default function Landing() {
             </h1>
 
             <p className="mt-4 max-w-lg text-base leading-7 text-slate-600">
-              Hệ thống quản lý thi đua cờ đỏ tại Trường THPT Nguyễn Trãi - Bình Dương.
+              Hệ thống quản lý thi đua cờ đỏ tại {school.schoolName}.
             </p>
 
             <div className="mt-8 flex flex-col gap-3 sm:flex-row">

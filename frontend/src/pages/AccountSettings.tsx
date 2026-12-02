@@ -65,8 +65,8 @@ export default function AccountSettings() {
             <h2 id="security-heading" className="text-lg font-semibold text-slate-900">Bảo mật</h2>
           </div>
 
-          <div className="divide-y divide-slate-100">
-            <Link
+          {user.demo_mode && user.role !== "admin" ? <p className="py-5 text-sm text-slate-600">Tài khoản demo dùng chung không thể đổi mật khẩu hoặc sử dụng Passkey.</p> : <div className="divide-y divide-slate-100">
+            {!user.demo_mode && <Link
               to="/account/passkeys"
               className="group flex min-h-24 items-center gap-4 py-5 transition hover:bg-blue-50/50 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-100"
             >
@@ -82,7 +82,7 @@ export default function AccountSettings() {
               <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-slate-400 transition group-hover:bg-white group-hover:text-[#2e77df]">
                 <ChevronRightIcon />
               </span>
-            </Link>
+            </Link>}
 
             <button
               type="button"
@@ -102,7 +102,7 @@ export default function AccountSettings() {
                 <ChevronRightIcon />
               </span>
             </button>
-          </div>
+          </div>}
         </section>
       </main>
       <Footer />

@@ -1,0 +1,53 @@
+name: edp-demo
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: edp_demo
+      POSTGRES_USER: edp_demo
+      POSTGRES_PASSWORD: ${DEMO_DB_PASSWORD:?Set DEMO_DB_PASSWORD}
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - demo_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U edp_demo -d edp_demo"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+  backend:
+    build: ./backend
+    command: ["sh", "-c", "node scripts/seed-demo.js && node server.js"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DEMO_MODE: "true"
+      NODE_ENV: production
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: edp_demo
+      DB_USER: edp_demo
+      DB_PASSWORD: ${DEMO_DB_PASSWORD:?Set DEMO_DB_PASSWORD}
+      SESSION_SECRET: ${DEMO_SESSION_SECRET:?Set DEMO_SESSION_SECRET}
+      SESSION_COOKIE_NAME: edp_demo_sid
+      BACKEND_ORIGIN: ${DEMO_ORIGIN:-https://demo.edp.io.vn}
+      WEBAUTHN_ORIGIN: ${DEMO_ORIGIN:-https://demo.edp.io.vn}
+      WEBAUTHN_RP_ID: ${DEMO_RP_ID:-demo.edp.io.vn}
+      DEMO_ADMIN_USERNAME: ${DEMO_ADMIN_USERNAME:?Set DEMO_ADMIN_USERNAME}
+      DEMO_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:?Set DEMO_ADMIN_PASSWORD}
+      DEMO_PUBLIC_PIN: "032026"
+      TZ: Asia/Ho_Chi_Minh
+    volumes:
+      - demo_uploads:/app/assets
+  frontend:
+    build: ./frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "127.0.0.1:${DEMO_FRONTEND_PORT:-5174}:80"
+volumes:
+  demo_postgres:
+  demo_uploads:

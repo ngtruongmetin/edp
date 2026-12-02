@@ -1,6 +1,8 @@
 const repository = require("./repository")
 
 const SETTING_DEFINITIONS = {
+  school_name: { key: "school_name", description: "Tên trường hiển thị" },
+  school_logo: { key: "school_logo", description: "Đường dẫn logo trường" },
   base_score: {
     key: "base_score",
     description: "Điểm gốc mặc định của mỗi lớp khi bắt đầu tuần thi đua",

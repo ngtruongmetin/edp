@@ -1,7 +1,9 @@
 import { Link } from "react-router-dom"
 import { usePageTitle } from "../utils/usePageTitle"
+import { useSchool } from "../utils/school"
 
 export default function NotFound() {
+  const school = useSchool()
   usePageTitle("EDP | Không tìm thấy")
 
   return (
@@ -9,8 +11,8 @@ export default function NotFound() {
       <div className="mx-auto flex min-h-[calc(100dvh-4rem)] w-full max-w-xl items-center justify-center">
         <div className="w-full rounded-[28px] border border-slate-200 bg-white p-8 text-center shadow-[0_16px_40px_rgba(15,23,42,0.06)]">
           <img
-            src="/logo.png"
-            alt="Logo Trường THPT Nguyễn Trãi - Bình Dương"
+            src={school.schoolLogo}
+            alt={`Logo ${school.schoolName}`}
             className="mx-auto h-12 w-12 rounded-2xl border border-slate-200 object-cover"
           />
 

@@ -14,6 +14,9 @@ Change password for any role (ban_can_su, co_do, admin, gvcn)
 body: { old_password, new_password, confirm_password }
 */
 router.post("/change-password", requireLogin, (req, res) => {
+  if (process.env.DEMO_MODE === "true" && req.session.user?.role !== "admin") {
+    return res.status(403).json({ error: "Tài khoản demo không thể đổi mật khẩu." })
+  }
   const { old_password, new_password, confirm_password } = req.body
 
   if (!old_password || !new_password || !confirm_password) {
@@ -129,6 +132,9 @@ Change PIN for Ban cán sự only
 body: { old_pin, new_pin, confirm_pin }
 */
 router.post("/change-pin", requireLogin, (req, res) => {
+  if (process.env.DEMO_MODE === "true") {
+    return res.status(403).json({ error: "Tài khoản demo không thể đổi mã PIN." })
+  }
   const { old_pin, new_pin, confirm_pin } = req.body
   const role = req.session.user?.role
   const classId = req.session.user?.class_id
@@ -233,7 +239,7 @@ router.get("/profile", requireLogin, (req, res) => {
         id: row.id,
         class_id: row.class_id,
         role: role,
-        password_changed: rolePasswordChanged === 1,
+        password_changed: process.env.DEMO_MODE === "true" || rolePasswordChanged === 1,
         created_at: row.created_at,
       })
     },

@@ -1,6 +1,7 @@
 import AssistantMarkdown from "../ai/AssistantMarkdown"
 import ModalShell from "../ModalShell"
 import type { GvcnAiReport } from "../../services/gvcnAiAssistant"
+import { useAuth } from "../../auth/AuthContext"
 
 type Props = {
   open: boolean
@@ -35,6 +36,7 @@ export default function GvcnWeeklyAiReportModal({
   onClose,
   onRegenerate,
 }: Props) {
+  const { user } = useAuth()
   if (!open) return null
 
   return (
@@ -68,9 +70,13 @@ export default function GvcnWeeklyAiReportModal({
           <div className="flex min-h-64 flex-col items-center justify-center text-center">
             <p className="text-sm font-medium text-red-700">Không thể tạo báo cáo</p>
             <p className="mt-2 max-w-md text-sm leading-6 text-slate-600">{error}</p>
-            <button type="button" onClick={onRegenerate} className="mt-5 rounded-xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#2468c8]">
+            {user?.demo_mode && <p className="mt-4 max-w-md text-sm leading-6 text-slate-600">Bạn đang sử dụng bản demo. Liên hệ với chúng tôi để tìm hiểu phiên bản đầy đủ với khả năng đáp ứng nhu cầu sử dụng của trường.</p>}
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+            {user?.demo_mode && <a className="rounded-xl bg-[#2e77df] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#2468c8]" href="https://www.facebook.com/edpstartup" target="_blank" rel="noopener noreferrer">Liên hệ fanpage</a>}
+            <button type="button" onClick={onRegenerate} className="rounded-xl border border-blue-200 bg-white px-5 py-2.5 text-sm font-semibold text-[#2e77df] transition hover:bg-blue-50">
               Thử lại
             </button>
+            </div>
           </div>
         ) : report ? (
           <AssistantMarkdown content={report.content} />

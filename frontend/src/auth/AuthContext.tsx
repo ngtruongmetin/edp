@@ -12,6 +12,7 @@ import { dutyStorage } from "../offline/duty/storage"
 
 export type User = {
   role: string
+  demo_mode?: boolean
   class_id?: number
   class_name?: string
   username?: string

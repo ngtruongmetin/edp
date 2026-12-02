@@ -10,6 +10,7 @@ import { getDashboardPath } from "../utils/authRoutes"
 import { usePageTitle } from "../utils/usePageTitle"
 import useKeyboardInsets from "../utils/useKeyboardInsets"
 import { getPasskeyErrorMessage, loginWithPasskey } from "../passkeys"
+import { useSchool } from "../utils/school"
 
 const roleOptions = [
   { value: "admin", label: "Quản trị" },
@@ -24,6 +25,8 @@ type ClassOption = {
 }
 
 export default function Login() {
+  const school = useSchool()
+  const [showPasskeyDemo, setShowPasskeyDemo] = useState(false)
   usePageTitle("EDP | Đăng nhập")
   useKeyboardInsets()
 
@@ -105,11 +108,12 @@ export default function Login() {
         })
       }
 
-      sessionStorage.setItem("edp:prompt-passkey-enrollment", "1")
+      if (!school.demoMode) sessionStorage.setItem("edp:prompt-passkey-enrollment", "1")
       await refresh()
       window.location.href = getDashboardPath(role)
-    } catch {
-      toast.error("Sai thông tin đăng nhập")
+    } catch (err: unknown) {
+      const response = err as { response?: { status?: number; data?: { error?: string } } }
+      toast.error(response.response?.status === 429 ? "Quá nhiều lần đăng nhập. Vui lòng thử lại sau." : "Sai thông tin đăng nhập")
     } finally {
       setSubmitting(false)
     }
@@ -227,7 +231,13 @@ export default function Login() {
                   <ClassSelector
                     classes={classes}
                     value={className}
-                    onChange={setClassName}
+                    onChange={(name) => {
+                      setClassName(name)
+                      if (school.demoMode && (name === "10A1" || name === "10A2")) {
+                        const prefix = role === "co_do" ? "Cd" : role === "gvcn" ? "Gvcn" : "Bcs"
+                        setPassword(prefix + name.toLowerCase())
+                      }
+                    }}
                   />
                 </div>
 
@@ -277,6 +287,7 @@ export default function Login() {
             type="button"
             disabled={submitting}
             onClick={async () => {
+              if (school.demoMode) { setShowPasskeyDemo(true); return }
               try {
                 setSubmitting(true)
                 const result = await loginWithPasskey()
@@ -295,6 +306,7 @@ export default function Login() {
           </button>
         </form>
       </main>
+      {showPasskeyDemo && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-labelledby="demo-passkey-title"><div className="w-full max-w-md rounded-3xl bg-white p-6 shadow-xl"><h2 id="demo-passkey-title" className="text-xl font-semibold">Trải nghiệm Passkey</h2><p className="mt-3 text-sm leading-6 text-slate-600">Bạn đang sử dụng bản demo. Liên hệ với chúng tôi để tìm hiểu phiên bản đầy đủ có tính năng đăng nhập bằng Passkey.</p><a href="https://www.facebook.com/edpstartup" target="_blank" rel="noopener noreferrer" className="mt-5 inline-block rounded-xl bg-[#2e77df] px-5 py-3 font-semibold text-white">Liên hệ fanpage</a><button type="button" onClick={() => setShowPasskeyDemo(false)} className="ml-3 mt-5 rounded-xl px-4 py-3 font-semibold text-slate-600">Đóng</button></div></div>}
     </div>
   )
 }
