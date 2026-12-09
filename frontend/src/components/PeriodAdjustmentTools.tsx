@@ -20,13 +20,13 @@ export default function PeriodAdjustmentTools({ period, periodKey, closed, onCha
       const url = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader()
         reader.onload = () => resolve(String(reader.result || ""))
-        reader.onerror = () => reject(new Error("Kh?ng th? ??c file"))
+        reader.onerror = () => reject(new Error("Không thể đọc file"))
         reader.readAsDataURL(file)
       })
       const fileData = url.split(",")[1] || ""
       const response = await api.post(`${endpoint}/import`, { [`${period}_key`]: periodKey, file_name: file.name, file_data: fileData })
       setData({ fileData, fileName: file.name, key: periodKey, rows: response.data.rows, skipped: response.data.skipped })
-    } catch (error) { toast.error(getApiErrorMessage(error, "Kh?ng th? ??c file Excel")) }
+    } catch (error) { toast.error(getApiErrorMessage(error, "Không thể đọc file Excel")) }
     finally { setBusy(false); if (input.current) input.current.value = "" }
   }
   async function submit() {
@@ -35,9 +35,9 @@ export default function PeriodAdjustmentTools({ period, periodKey, closed, onCha
     try {
       const response = await api.post(`${endpoint}/import`, { [`${period}_key`]: data.key, file_name: data.fileName, file_data: data.fileData, confirm: true })
       setData(null)
-      toast.success(`?? nh?p ${response.data.imported} l?p`)
+      toast.success(`Đã nhập ${response.data.imported} lớp`)
       await onChanged()
-    } catch (error) { toast.error(getApiErrorMessage(error, "Kh?ng th? nh?p Excel")) }
+    } catch (error) { toast.error(getApiErrorMessage(error, "Không thể nhập Excel")) }
     finally { setBusy(false) }
   }
   async function download() {
@@ -46,28 +46,28 @@ export default function PeriodAdjustmentTools({ period, periodKey, closed, onCha
       const url = URL.createObjectURL(response.data)
       const link = document.createElement("a")
       link.href = url; link.download = `template_${period}_adjustments.xlsx`; link.click(); URL.revokeObjectURL(url)
-    } catch (error) { toast.error(getApiErrorMessage(error, "Kh?ng t?i ???c file m?u")) }
+    } catch (error) { toast.error(getApiErrorMessage(error, "Không tải được file mẫu")) }
   }
   async function deleteAll() {
-    if (!confirm(`X?a ?i?m c?ng/tr? ri?ng c?a t?t c? l?p trong k? ${periodKey}?`)) return
+    if (!confirm(`Xóa điểm cộng/trừ riêng của tất cả lớp trong kỳ ${periodKey}?`)) return
     setBusy(true)
     try {
       const response = await api.delete(`${endpoint}/all`, { data: { [`${period}_key`]: periodKey } })
-      toast.success(`?? x?a ?i?u ch?nh c?a ${response.data.deleted} l?p`)
+      toast.success(`Đã xóa điều chỉnh của ${response.data.deleted} lớp`)
       await onChanged()
-    } catch (error) { toast.error(getApiErrorMessage(error, "Kh?ng th? x?a ?i?m c?ng/tr?")) }
+    } catch (error) { toast.error(getApiErrorMessage(error, "Không thể xóa điểm cộng/trừ")) }
     finally { setBusy(false) }
   }
   return <>
-    <button className={button} disabled={!periodKey || closed || busy} onClick={() => input.current?.click()}>Nh?p Excel c?ng/tr?</button>
+    <button className={button} disabled={!periodKey || closed || busy} onClick={() => input.current?.click()}>Nhập Excel cộng/trừ</button>
     <input ref={input} type="file" accept=".xlsx,.xls" className="hidden" onChange={e => { const file = e.target.files?.[0]; if (file) void selectFile(file) }} />
-    <button className={button} onClick={() => void download()}>T?i file m?u</button>
-    <button className={`${button} text-red-600`} disabled={!periodKey || closed || busy} onClick={() => void deleteAll()}>X?a ?i?m t?t c? l?p</button>
+    <button className={button} onClick={() => void download()}>Tải file mẫu</button>
+    <button className={`${button} text-red-600`} disabled={!periodKey || closed || busy} onClick={() => void deleteAll()}>Xóa điểm tất cả lớp</button>
     {data && <ModalShell className="max-h-[calc(100dvh-2rem)] max-w-2xl overflow-y-auto p-6" onClose={busy ? undefined : () => setData(null)}>
-      <h2 className="text-lg font-semibold">Xem tr??c ?i?m c?ng/tr?</h2>
-      <p className="mt-2 text-sm text-gray-600">K?: {data.key} ? {data.rows.length} l?p ? B? qua {data.skipped} h?ng. ?i?m v? l? do hi?n c? c?a c?c l?p n?y s? b? ghi ??.</p>
-      <div className="mt-4 overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr><th className="p-2">L?p</th><th className="p-2">?i?m</th><th className="p-2">L? do</th></tr></thead><tbody>{data.rows.map(row => <tr key={row.class_name} className="border-t"><td className="p-2">{row.class_name}</td><td className="p-2">{row.delta > 0 ? `+${row.delta}` : row.delta}</td><td className="p-2">{row.reason}</td></tr>)}</tbody></table></div>
-      <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={busy} onClick={() => setData(null)}>H?y</button><button className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50" disabled={busy || closed || data.key !== periodKey} onClick={() => void submit()}>{busy ? "?ang nh?p..." : "Import"}</button></div>
+      <h2 className="text-lg font-semibold">Xem trước điểm cộng/trừ</h2>
+      <p className="mt-2 text-sm text-gray-600">Kỳ: {data.key} · {data.rows.length} lớp · Bỏ qua {data.skipped} hàng. Điểm và lý do hiện có của các lớp này sẽ bị ghi đè.</p>
+      <div className="mt-4 overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr><th className="p-2">Lớp</th><th className="p-2">Điểm</th><th className="p-2">Lý do</th></tr></thead><tbody>{data.rows.map(row => <tr key={row.class_name} className="border-t"><td className="p-2">{row.class_name}</td><td className="p-2">{row.delta > 0 ? `+${row.delta}` : row.delta}</td><td className="p-2">{row.reason}</td></tr>)}</tbody></table></div>
+      <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={busy} onClick={() => setData(null)}>Hủy</button><button className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50" disabled={busy || closed || data.key !== periodKey} onClick={() => void submit()}>{busy ? "Đang nhập..." : "Import"}</button></div>
     </ModalShell>}
   </>
 }
