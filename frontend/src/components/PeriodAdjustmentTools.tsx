@@ -1,4 +1,5 @@
 import { useRef, useState } from "react"
+import { createPortal } from "react-dom"
 import toast from "react-hot-toast"
 import { api } from "../api/api"
 import { getApiErrorMessage } from "../utils/getApiErrorMessage"
@@ -63,11 +64,11 @@ export default function PeriodAdjustmentTools({ period, periodKey, closed, onCha
     <input ref={input} type="file" accept=".xlsx,.xls" className="hidden" onChange={e => { const file = e.target.files?.[0]; if (file) void selectFile(file) }} />
     <button className={button} onClick={() => void download()}>Tải file mẫu</button>
     <button className={`${button} text-red-600`} disabled={!periodKey || closed || busy} onClick={() => void deleteAll()}>Xóa điểm tất cả lớp</button>
-    {data && <ModalShell className="max-h-[calc(100dvh-2rem)] max-w-2xl overflow-y-auto p-6" onClose={busy ? undefined : () => setData(null)}>
-      <h2 className="text-lg font-semibold">Xem trước điểm cộng/trừ</h2>
+    {data && createPortal(<ModalShell className="flex max-h-[calc(100dvh-2rem)] max-w-2xl flex-col overflow-hidden p-6" onClose={busy ? undefined : () => setData(null)}>
+      <h2 className="pr-12 text-lg font-semibold">Xem trước điểm cộng/trừ</h2>
       <p className="mt-2 text-sm text-gray-600">Kỳ: {data.key} · {data.rows.length} lớp · Bỏ qua {data.skipped} hàng. Điểm và lý do hiện có của các lớp này sẽ bị ghi đè.</p>
-      <div className="mt-4 overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr><th className="p-2">Lớp</th><th className="p-2">Điểm</th><th className="p-2">Lý do</th></tr></thead><tbody>{data.rows.map(row => <tr key={row.class_name} className="border-t"><td className="p-2">{row.class_name}</td><td className="p-2">{row.delta > 0 ? `+${row.delta}` : row.delta}</td><td className="p-2">{row.reason}</td></tr>)}</tbody></table></div>
+      <div className="mt-4 min-h-0 overflow-auto"><table className="w-full text-left text-sm"><thead><tr><th className="p-2">Lớp</th><th className="p-2">Điểm</th><th className="p-2">Lý do</th></tr></thead><tbody>{data.rows.map(row => <tr key={row.class_name} className="border-t"><td className="p-2">{row.class_name}</td><td className="p-2">{row.delta > 0 ? `+${row.delta}` : row.delta}</td><td className="p-2">{row.reason}</td></tr>)}</tbody></table></div>
       <div className="mt-5 flex justify-end gap-3"><button className={button} disabled={busy} onClick={() => setData(null)}>Hủy</button><button className="rounded-2xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50" disabled={busy || closed || data.key !== periodKey} onClick={() => void submit()}>{busy ? "Đang nhập..." : "Import"}</button></div>
-    </ModalShell>}
+    </ModalShell>, document.body)}
   </>
 }

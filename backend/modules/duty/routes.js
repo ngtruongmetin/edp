@@ -4225,7 +4225,7 @@ router.get(
           y.name,
           ms.closed_at,
           ms.updated_at
-        ORDER BY ${monthOrderSql("m")} ASC, m.id ASC
+        ORDER BY ${monthOrderSql("m")} DESC NULLS LAST, m.id DESC
       `,
       [],
       (err, rows) => {
@@ -4785,7 +4785,7 @@ router.get(
           s.name,
           ss.closed_at,
           ss.updated_at
-        ORDER BY y.name DESC, s.semester_number ASC
+        ORDER BY y.name DESC, s.semester_number DESC
       `,
       [],
       (err, rows) => {
