@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { Link } from "react-router-dom"
 import toast from "react-hot-toast"
 
 import { api } from "../../api/api"
 import Navbar from "../../components/Navbar"
+import PeriodAdjustmentTools from "../../components/PeriodAdjustmentTools"
 import Footer from "../../components/Footer"
 import { getApiErrorMessage } from "../../utils/getApiErrorMessage"
 import { usePageTitle } from "../../utils/usePageTitle"
@@ -31,8 +32,6 @@ export default function AdminMonthSummary() {
   const [adjDelta, setAdjDelta] = useState("0")
   const [adjReason, setAdjReason] = useState("")
   const [savingAdj, setSavingAdj] = useState(false)
-  const [uploadingMonthAdj, setUploadingMonthAdj] = useState(false)
-  const monthAdjFileRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     void boot()
@@ -186,58 +185,6 @@ export default function AdminMonthSummary() {
     }
   }
 
-  async function uploadMonthAdjustmentFile(file: File) {
-    if (!monthKey) {
-      toast.error("Chọn tháng trước")
-      return
-    }
-    setUploadingMonthAdj(true)
-    try {
-      const dataUrl: string = await new Promise((resolve, reject) => {
-        const fr = new FileReader()
-        fr.onload = () => resolve(String(fr.result || ""))
-        fr.onerror = () => reject(new Error("Không thể đọc file"))
-        fr.readAsDataURL(file)
-      })
-      const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl
-      const res = await api.post("/duty/admin/month/adjustment/upload", {
-        month_key: monthKey,
-        file_name: file.name,
-        file_data: base64,
-      })
-      toast.success(`Đã nhập ${Number(res.data?.imported || 0)} lớp`)
-      await preview()
-      if (detailClass) await openDetail(detailClass)
-    } catch (err: any) {
-      const msg = err?.response?.data?.error || err?.message || "Không thể nhập file Excel"
-      toast.error(msg)
-    } finally {
-      setUploadingMonthAdj(false)
-      if (monthAdjFileRef.current) monthAdjFileRef.current.value = ""
-    }
-  }
-
-  async function downloadAdjustmentTemplate() {
-    try {
-      const res = await api.get("/duty/admin/month/adjustment/template", {
-        responseType: "blob",
-      })
-      const blob = new Blob([res.data], {
-        type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = "template_month_adjustments.xlsx"
-      document.body.appendChild(a)
-      a.click()
-      a.remove()
-      URL.revokeObjectURL(url)
-    } catch (err: any) {
-      toast.error(err?.response?.data?.error || "Không tải được file mẫu")
-    }
-  }
-
   const currentMonth = selectedMonth()
 
   return (
@@ -291,19 +238,7 @@ export default function AdminMonthSummary() {
             >
               Tải kết quả
             </button>
-            <button
-              onClick={() => monthAdjFileRef.current?.click()}
-              disabled={!monthKey || !!closedAt || uploadingMonthAdj}
-              className="rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50 disabled:opacity-50"
-            >
-              {uploadingMonthAdj ? "Đang nhập..." : "Nhập Excel cộng/trừ"}
-            </button>
-            <button
-              onClick={() => void downloadAdjustmentTemplate()}
-              className="rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-gray-900 shadow-sm ring-1 ring-blue-50"
-            >
-              Tải file mẫu
-            </button>
+            <PeriodAdjustmentTools period="month" periodKey={monthKey} closed={!!closedAt} onChanged={async () => { await preview(); if (detailClass) await openDetail(detailClass) }} />
             <button
               onClick={exportExcel}
               disabled={!monthKey}
@@ -311,16 +246,6 @@ export default function AdminMonthSummary() {
             >
               Xuất Excel
             </button>
-            <input
-              ref={monthAdjFileRef}
-              type="file"
-              accept=".xlsx,.xls"
-              className="hidden"
-              onChange={(e) => {
-                const file = e.target.files?.[0]
-                if (file) void uploadMonthAdjustmentFile(file)
-              }}
-            />
           </div>
 
           <div className="mt-4 rounded-2xl bg-slate-50 p-4 flex flex-wrap gap-3 items-center">

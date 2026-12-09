@@ -4344,6 +4344,71 @@ router.delete(
   },
 )
 
+// Shared import and bulk deletion for period-specific adjustments.
+const adjustmentPeriods = {
+  month: { key: "month_key", table: "month_adjustments", summaries: "month_summaries", normalize: normalizeMonthKey },
+  semester: { key: "semester_key", table: "semester_adjustments", summaries: "semester_summaries", normalize: normalizeSemesterKey },
+  year: { key: "year_key", table: "year_adjustments", summaries: "year_summaries", normalize: normalizeYearKey },
+}
+
+function parseAdjustmentFile(fileData, fileName) {
+  const workbook = xlsx.read(Buffer.from(fileData, "base64"), { type: "buffer" })
+  const ws = workbook.Sheets[workbook.SheetNames?.[0]]
+  if (!ws || !ws["!ref"]) throw new Error("File Excel kh?ng c? d? li?u")
+  const range = xlsx.utils.decode_range(ws["!ref"])
+  const rows = new Map()
+  let skipped = 0
+  for (let r = 2; r <= range.e.r; r += 1) {
+    const cell = (c) => ws[xlsx.utils.encode_cell({ c, r })]?.v
+    const className = String(cell(0) || "").trim().toUpperCase()
+    const delta = Number(cell(1) || 0)
+    if (!className || !Number.isFinite(delta)) { skipped += 1; continue }
+    rows.set(className, { class_name: className, delta, reason: String(cell(2) || `Nh?p t? Excel: ${fileName}`).trim() })
+  }
+  if (!rows.size) throw new Error("Kh?ng c? d? li?u h?p l? t? h?ng 3")
+  return { rows: [...rows.values()], skipped }
+}
+
+for (const [period, config] of Object.entries(adjustmentPeriods)) {
+  router.post(`/admin/${period}/adjustment/import`, requireLogin, requireRole(["admin"]), (req, res) => {
+    const key = config.normalize(req.body[config.key])
+    if (!key || !req.body.file_data) return res.status(400).json({ error: "Thi?u k? ho?c file Excel" })
+    isPeriodClosed(config.summaries, config.key, key, async (err, closed) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (closed) return res.status(403).json({ error: "K? ?? kh?a" })
+      let result
+      try { result = parseAdjustmentFile(req.body.file_data, String(req.body.file_name || "file.xlsx")) }
+      catch (error) { return res.status(400).json({ error: error.message || "Kh?ng ??c ???c file Excel" }) }
+      if (!req.body.confirm) return res.json(result)
+      try {
+        await db.withTransaction(async () => {
+          for (const row of result.rows) {
+            const now = time.now()
+            await db.run(`INSERT INTO ${config.table} (${config.key}, class_name, plus_points, minus_points, reason, created_at, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (${config.key}, class_name) DO UPDATE SET
+              plus_points=excluded.plus_points, minus_points=excluded.minus_points, reason=excluded.reason, updated_at=excluded.updated_at`,
+              [key, row.class_name, Math.max(row.delta, 0), Math.max(-row.delta, 0), row.reason, now, now])
+          }
+        })
+        res.json({ success: true, imported: result.rows.length })
+      } catch (error) { res.status(500).json({ error: error.message }) }
+    })
+  })
+  router.delete(`/admin/${period}/adjustment/all`, requireLogin, requireRole(["admin"]), (req, res) => {
+    const key = config.normalize(req.body[config.key])
+    if (!key) return res.status(400).json({ error: "Thi?u k?" })
+    isPeriodClosed(config.summaries, config.key, key, (err, closed) => {
+      if (err) return res.status(500).json({ error: err.message })
+      if (closed) return res.status(403).json({ error: "K? ?? kh?a" })
+      db.run(`DELETE FROM ${config.table} WHERE ${config.key}=?`, [key], function (deleteErr) {
+        if (deleteErr) return res.status(500).json({ error: deleteErr.message })
+        res.json({ success: true, deleted: this?.changes || 0 })
+      })
+    })
+  })
+  if (period !== "month") router.get(`/admin/${period}/adjustment/template`, requireLogin, requireRole(["admin"]), (req, res) => res.redirect("/api/duty/admin/month/adjustment/template"))
+}
+
 router.post(
   "/admin/month/adjustment/upload",
   requireLogin,
@@ -4442,6 +4507,7 @@ router.get(
         { header: "Điểm cộng/trừ", key: "delta", width: 18 },
         { header: "Lý do", key: "reason", width: 36 },
       ]
+      ws.addRow(["Nh?p d? li?u t? h?ng 3", "S? d??ng: c?ng; s? ?m: tr?", "L? do (kh?ng b?t bu?c)"])
       ws.addRow({ class_name: "10A1", delta: 10, reason: "Điểm cộng phong trào tháng" })
       ws.addRow({ class_name: "11A1", delta: -5, reason: "Điểm trừ vi phạm cấp tháng" })
       ws.getRow(1).font = { bold: true }

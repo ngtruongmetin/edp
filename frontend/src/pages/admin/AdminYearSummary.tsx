@@ -4,6 +4,7 @@ import toast from "react-hot-toast"
 
 import { api } from "../../api/api"
 import Navbar from "../../components/Navbar"
+import PeriodAdjustmentTools from "../../components/PeriodAdjustmentTools"
 import Footer from "../../components/Footer"
 import { getApiErrorMessage } from "../../utils/getApiErrorMessage"
 import { usePageTitle } from "../../utils/usePageTitle"
@@ -234,6 +235,7 @@ export default function AdminYearSummary() {
             >
               Tải kết quả
             </button>
+            <PeriodAdjustmentTools period="year" periodKey={yearKey} closed={!!closedAt} onChanged={async () => { await preview(); if (detailClass) await openDetail(detailClass) }} />
             <button
               onClick={exportExcel}
               disabled={!yearKey}
