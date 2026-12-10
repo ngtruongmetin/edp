@@ -2186,9 +2186,12 @@ function loadComputedPeriodSummary(periodType, key, cb) {
     if (!meta) return cb(Object.assign(new Error("Period not found"), { status: 404 }))
 
     if (meta.closed_at) {
-      return loadPeriodScores(config.scoreTable, config.keyField, key, (scoreErr, scores) => {
-        if (scoreErr) return cb(scoreErr)
-        cb(null, { meta, scores_by_grade: periodToRowsByGrade(scores || []) })
+      return loadAdjustments(config.adjustmentTable, config.keyField, key, (adjustErr, adjustments) => {
+        if (adjustErr) return cb(adjustErr)
+        computePeriodForDisplay(periodType, key, meta, adjustments, (scoreErr, scores) => {
+          if (scoreErr) return cb(scoreErr)
+          cb(null, { meta, scores_by_grade: periodToRowsByGrade(scores || []) })
+        })
       })
     }
 
@@ -2252,7 +2255,23 @@ function computeFromChildPeriods(periodType, meta, adjustments, cb) {
 
 function computePeriodForDisplay(periodType, key, meta, adjustments, cb) {
   if (meta?.closed_at) {
-    return loadPeriodScores(`${periodType}_scores`, `${periodType}_key`, key, cb)
+    return loadPeriodScores(`${periodType}_scores`, `${periodType}_key`, key, (err, scores) => {
+      if (err) return cb(err)
+      const childKeys = periodType === "month" ? meta.week_ids : periodType === "semester" ? meta.month_keys : meta.semester_keys
+      if (!childKeys?.length) return cb(null, scores)
+      const compute = periodType === "month"
+        ? (done) => computePeriodFromWeeks(meta.week_ids || [], adjustments, done)
+        : (done) => computeFromChildPeriods(periodType, meta, adjustments, done)
+      compute((computeErr, currentRows) => {
+        if (computeErr) return cb(computeErr)
+        const current = new Map((periodType === "month" ? toMonthRows(currentRows) : currentRows).map((row) => [row.class_name, row]))
+        cb(null, scores.map((score) => {
+          const detail = current.get(score.class_name)
+          if (!detail || Math.abs(Number(detail.total_score) - Number(score.total_score)) > 1e-9) return score
+          return { ...detail, ...score }
+        }))
+      })
+    })
   }
   if (periodType === "month") {
     return computePeriodFromWeeks(meta.week_ids || [], adjustments, cb)

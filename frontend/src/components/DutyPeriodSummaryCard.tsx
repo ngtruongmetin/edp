@@ -110,7 +110,6 @@ export default function DutyPeriodSummaryCard({
               </div>
             ))}
           </div>
-          {mine?.child_details?.length ? <div className="text-xs text-gray-600">{mine.child_details.map((child) => <div key={child.period_key}>{child.period_key}: {child.total_score} điểm</div>)}</div> : null}
 
           <div className="rounded-2xl bg-slate-50 p-4">
             <div className="text-sm font-semibold text-gray-900">Thống kê {label}</div>
