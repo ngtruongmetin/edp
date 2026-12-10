@@ -85,8 +85,8 @@ export default function DutyPeriodSummaryCard({
       <div className="flex items-center gap-3">
         <div>
           <div className="text-sm font-semibold text-gray-900">{title}</div>
-          {summary && !loading && <div className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${summary.closed_at ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200" : "bg-amber-50 text-amber-800 ring-1 ring-amber-200"}`}>
-            <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${summary.closed_at ? "bg-emerald-600" : "bg-amber-500"}`} />
+          {summary && !loading && <div className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${summary.closed_at ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200" : "bg-red-50 text-red-700 ring-1 ring-red-200"}`}>
+            <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${summary.closed_at ? "bg-emerald-600" : "bg-red-600"}`} />
             {summary.closed_at ? "Đã tổng kết" : "Dữ liệu tạm tính"}
           </div>}
         </div>

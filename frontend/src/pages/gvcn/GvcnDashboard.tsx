@@ -510,7 +510,7 @@ export default function GvcnDashboard() {
       setAiReport(report)
     } catch (err) {
       console.error(err)
-      setAiError(getApiErrorMessage(err, "Không thể phân tích dữ liệu nề nếp"))
+      setAiError("Đang quá tải lưu lượng sử dụng, vui lòng thử lại sau")
     } finally {
       if (force) setAiRegenerating(false)
       else setAiLoading(false)

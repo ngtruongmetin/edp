@@ -66,8 +66,7 @@ export default function GvcnWeeklyAiReportModal({
           </div>
         ) : error ? (
           <div className="flex min-h-64 flex-col items-center justify-center text-center">
-            <p className="text-sm font-medium text-red-700">Không thể tạo báo cáo</p>
-            <p className="mt-2 max-w-md text-sm leading-6 text-slate-600">{error}</p>
+            <p className="max-w-md text-sm font-medium leading-6 text-red-700">{error}</p>
             <button type="button" onClick={onRegenerate} className="mt-5 rounded-xl bg-[#2e77df] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[#2468c8]">
               Thử lại
             </button>
