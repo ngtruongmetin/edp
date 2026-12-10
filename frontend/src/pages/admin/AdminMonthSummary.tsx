@@ -159,7 +159,7 @@ export default function AdminMonthSummary() {
       await preview()
       await openDetail(detailClass)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể lưu điều chỉnh"))
+      toast.error(getApiErrorMessage(err, "Không thể lưu điểm cộng, trừ"))
     } finally {
       setSavingAdj(false)
     }
@@ -179,7 +179,7 @@ export default function AdminMonthSummary() {
       await preview()
       await openDetail(detailClass)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể xóa điều chỉnh"))
+      toast.error(getApiErrorMessage(err, "Không thể xóa điểm cộng, trừ"))
     } finally {
       setSavingAdj(false)
     }
@@ -334,11 +334,11 @@ export default function AdminMonthSummary() {
                 <div className="mt-3 text-sm text-gray-600">Đang tải...</div>
               ) : (
                 <div className="mt-3 space-y-3">
-                  <div className="grid grid-cols-3 gap-3">
-                    <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
-                      <div className="text-[11px] text-gray-500">Tổng tuần</div>
+                  <div className="grid grid-cols-3 gap-2 sm:gap-3">
+                    <div className="min-w-0 rounded-2xl bg-white p-2 sm:p-4 ring-1 ring-blue-50">
+                      <div className="text-[11px] text-gray-500">Tổng điểm các tuần</div>
                       <div className="mt-0.5 text-lg font-semibold text-gray-900">
-                        {Number(detail.breakdown?.week_total || 0)}
+                        {detail.breakdown?.week_total == null ? "—" : Number(detail.breakdown.week_total)}
                       </div>
                       <div className="mt-2 space-y-0.5">
                         {(detail.week_details || []).map((w: any, idx: number) => (
@@ -348,18 +348,18 @@ export default function AdminMonthSummary() {
                         ))}
                       </div>
                     </div>
-                    <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
-                      <div className="text-[11px] text-gray-500">Cộng, trừ tháng</div>
+                    <div className="min-w-0 rounded-2xl bg-white p-2 sm:p-4 ring-1 ring-blue-50">
+                      <div className="text-[11px] text-gray-500">Điểm cộng, trừ tháng</div>
                       <div
                         className={`mt-0.5 text-lg font-semibold ${
                           Number(detail.breakdown?.month_adjust_points || 0) >= 0 ? "text-[#2e77df]" : "text-red-600"
                         }`}
                       >
-                        {Number(detail.breakdown?.month_adjust_points || 0)}
+                        {detail.breakdown?.month_adjust_points == null ? "—" : Number(detail.breakdown.month_adjust_points)}
                       </div>
                     </div>
-                    <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
-                      <div className="text-[11px] text-gray-500">Tổng điểm</div>
+                    <div className="min-w-0 rounded-2xl bg-white p-2 sm:p-4 ring-1 ring-blue-50">
+                      <div className="text-[11px] text-gray-500">Tổng điểm tháng</div>
                       <div className="mt-0.5 text-lg font-semibold text-gray-900">
                         {Number(detail.breakdown?.total_score || 0)}
                       </div>
@@ -367,7 +367,7 @@ export default function AdminMonthSummary() {
                   </div>
 
                   <div className="rounded-2xl bg-slate-50 p-4">
-                    <div className="text-sm font-semibold text-gray-900">Điều chỉnh thêm theo tháng</div>
+                    <div className="text-sm font-semibold text-gray-900">Điểm cộng, trừ riêng theo tháng</div>
                     <div className="mt-3">
                       <div className="text-[11px] text-gray-500">Cộng, trừ tháng (nhập số âm nếu trừ)</div>
                       <input
@@ -396,7 +396,7 @@ export default function AdminMonthSummary() {
                       disabled={savingAdj || !!closedAt}
                       className="mt-2 w-full rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-red-600 shadow-sm ring-1 ring-red-100 disabled:opacity-50"
                     >
-                      Xóa điều chỉnh
+                      Xóa điểm cộng, trừ
                     </button>
                   </div>
                 </div>

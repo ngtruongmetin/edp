@@ -54,7 +54,7 @@ export default function PeriodAdjustmentTools({ period, periodKey, closed, onCha
     setBusy(true)
     try {
       const response = await api.delete(`${endpoint}/all`, { data: { [`${period}_key`]: periodKey } })
-      toast.success(`Đã xóa điều chỉnh của ${response.data.deleted} lớp`)
+      toast.success(`Đã xóa điểm cộng, trừ của ${response.data.deleted} lớp`)
       await onChanged()
     } catch (error) { toast.error(getApiErrorMessage(error, "Không thể xóa điểm cộng/trừ")) }
     finally { setBusy(false) }

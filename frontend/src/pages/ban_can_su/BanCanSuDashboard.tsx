@@ -9,7 +9,7 @@ import SignatureDisplay from "../../components/SignatureDisplay"
 import Footer from "../../components/Footer"
 import AbsenceEvidencePanel from "../../components/AbsenceEvidencePanel"
 import DutyPeriodSelector, { type DutyPeriodTree } from "../../components/DutyPeriodSelector"
-import DutyPeriodSummaryCard, { type DutyPeriodSummary } from "../../components/DutyPeriodSummaryCard"
+import DutyPeriodSummaryCard, { periodScoreTiles, type DutyPeriodSummary } from "../../components/DutyPeriodSummaryCard"
 import { formatDutyStatus } from "../../utils/dutyFormat"
 import { effectiveViolationScore, violationQuantityLabel } from "../../utils/dutyViolations"
 import { getApiErrorMessage } from "../../utils/getApiErrorMessage"
@@ -309,15 +309,6 @@ export default function BanCanSuDashboard() {
     return sessions.filter((s) => s.status === "signed").length
   }, [sessions])
 
-  const weekScoreStats = useMemo(() => {
-    const mine = summary?.my_summary
-    return {
-      plus: Number(mine?.plus_points || 0),
-      minus: Number(mine?.minus_points || 0),
-      total: Number(mine?.total_score ?? mine?.score ?? 0),
-    }
-  }, [summary])
-
   const periodLabel = weekId ? "tuần" : monthKey ? "tháng" : semesterKey ? "học kỳ" : "năm học"
   const summaryTitle = `Tổng kết ${periodLabel}`
 
@@ -341,27 +332,13 @@ export default function BanCanSuDashboard() {
               <div className="text-sm opacity-90">{todayDate}</div>
             </div>
 
-            <div className="mt-4 grid grid-cols-3 gap-3">
-              <div className="rounded-2xl bg-white/10 px-3 py-3">
-                <div className="text-xs opacity-80">Điểm cộng</div>
-                <div className="mt-0.5 text-base font-semibold">
-                  {weekScoreStats.plus > 0 ? `+${weekScoreStats.plus}` : String(weekScoreStats.plus)}
+            <div className="mt-4 grid grid-cols-3 gap-2">
+              {periodScoreTiles(summary, weekId ? "week" : monthKey ? "month" : semesterKey ? "semester" : "year").map((tile) => (
+                <div key={tile.label} className="min-w-0 rounded-2xl bg-white/10 px-2 py-3 sm:px-4">
+                  <div className="text-xs opacity-80">{tile.label}</div>
+                  <div className="mt-0.5 break-words text-base font-semibold">{tile.value}</div>
                 </div>
-              </div>
-
-              <div className="rounded-2xl bg-white/10 px-3 py-3">
-                <div className="text-xs opacity-80">Điểm trừ</div>
-                <div className="mt-0.5 text-base font-semibold">
-                  {weekScoreStats.minus > 0 ? `-${weekScoreStats.minus}` : "0"}
-                </div>
-              </div>
-
-              <div className="rounded-2xl bg-white/10 px-3 py-3">
-                <div className="text-xs opacity-80">Tổng điểm {periodLabel}</div>
-                <div className="mt-0.5 text-base font-semibold">
-                  {weekScoreStats.total > 0 ? `+${weekScoreStats.total}` : String(weekScoreStats.total)}
-                </div>
-              </div>
+              ))}
             </div>
 
             {weekId ? (

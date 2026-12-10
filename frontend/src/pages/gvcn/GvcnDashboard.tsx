@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { useOutletContext } from "react-router-dom"
 import toast from "react-hot-toast"
 
@@ -9,7 +9,7 @@ import SignatureDisplay from "../../components/SignatureDisplay"
 import Footer from "../../components/Footer"
 import AbsenceEvidencePanel from "../../components/AbsenceEvidencePanel"
 import DutyPeriodSelector, { type DutyPeriodTree } from "../../components/DutyPeriodSelector"
-import DutyPeriodSummaryCard, { type DutyPeriodSummary } from "../../components/DutyPeriodSummaryCard"
+import DutyPeriodSummaryCard, { periodScoreTiles, type DutyPeriodSummary } from "../../components/DutyPeriodSummaryCard"
 import GvcnWeeklyAiReportModal from "../../components/gvcn/GvcnWeeklyAiReportModal"
 import { GVCN_WEEKLY_SUMMARY_TASK, requestGvcnAiReport, type GvcnAiReport } from "../../services/gvcnAiAssistant"
 import { formatDutyStatus } from "../../utils/dutyFormat"
@@ -554,15 +554,6 @@ export default function GvcnDashboard() {
     return dt.toLocaleDateString("vi-VN", { weekday: "short" })
   }
 
-  const weekScoreStats = useMemo(() => {
-    const mine = summary?.my_summary
-    return {
-      plus: Number(mine?.plus_points || 0),
-      minus: Number(mine?.minus_points || 0),
-      total: Number(mine?.total_score ?? mine?.score ?? 0),
-    }
-  }, [summary])
-
   const periodLabel = weekId ? "tuần" : monthKey ? "tháng" : semesterKey ? "học kỳ" : "năm học"
   const summaryTitle = `Tổng kết ${periodLabel}`
 
@@ -586,27 +577,13 @@ export default function GvcnDashboard() {
               <div className="text-sm opacity-90">{todayDate}</div>
             </div>
 
-            <div className="mt-4 grid grid-cols-3 gap-3">
-              <div className="rounded-2xl bg-white/10 px-4 py-3">
-                <div className="text-xs opacity-80">Điểm cộng</div>
-                <div className="mt-0.5 text-lg font-semibold">
-                  {weekScoreStats.plus > 0 ? `+${weekScoreStats.plus}` : String(weekScoreStats.plus)}
+            <div className="mt-4 grid grid-cols-3 gap-2">
+              {periodScoreTiles(summary, weekId ? "week" : monthKey ? "month" : semesterKey ? "semester" : "year").map((tile) => (
+                <div key={tile.label} className="min-w-0 rounded-2xl bg-white/10 px-2 py-3 sm:px-4">
+                  <div className="text-xs opacity-80">{tile.label}</div>
+                  <div className="mt-0.5 break-words text-base font-semibold">{tile.value}</div>
                 </div>
-              </div>
-
-              <div className="rounded-2xl bg-white/10 px-4 py-3">
-                <div className="text-xs opacity-80">Điểm trừ</div>
-                <div className="mt-0.5 text-lg font-semibold">
-                  {weekScoreStats.minus > 0 ? `-${weekScoreStats.minus}` : "0"}
-                </div>
-              </div>
-
-              <div className="rounded-2xl bg-white/10 px-4 py-3">
-                <div className="text-xs opacity-80">Tổng điểm {periodLabel}</div>
-                <div className="mt-0.5 text-lg font-semibold">
-                  {weekScoreStats.total > 0 ? `+${weekScoreStats.total}` : String(weekScoreStats.total)}
-                </div>
-              </div>
+              ))}
             </div>
           </div>
         </div>
@@ -804,7 +781,7 @@ export default function GvcnDashboard() {
                         <div className="mt-0.5 text-xs text-gray-500">
                           {v.category} | {violationQuantityLabel(v)} ({v.score_delta})
                         </div>
-                        {v.note && !String(v.note).toUpperCase().includes("HẠNG CHÓT") ? (
+                        {v.note ? (
                           <div className="mt-1 text-xs text-gray-600">Ghi chú: {v.note}</div>
                         ) : null}
                       </div>

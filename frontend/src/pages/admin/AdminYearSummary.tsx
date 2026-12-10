@@ -155,7 +155,7 @@ export default function AdminYearSummary() {
       await preview()
       await openDetail(detailClass)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể lưu điều chỉnh"))
+      toast.error(getApiErrorMessage(err, "Không thể lưu điểm cộng, trừ"))
     } finally {
       setSavingAdj(false)
     }
@@ -176,7 +176,7 @@ export default function AdminYearSummary() {
       await preview()
       await openDetail(detailClass)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể xóa điều chỉnh"))
+      toast.error(getApiErrorMessage(err, "Không thể xóa điểm cộng, trừ"))
     } finally {
       setSavingAdj(false)
     }
@@ -331,25 +331,23 @@ export default function AdminYearSummary() {
                 <div className="mt-3 text-sm text-gray-600">Đang tải...</div>
               ) : (
                 <div className="mt-3 space-y-3">
-                  <div className="grid grid-cols-2 gap-3">
-                    <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
-                      <div className="text-[11px] text-gray-500">Điểm cộng</div>
+                  <div className="grid grid-cols-3 gap-2 sm:gap-3">
+                    <div className="min-w-0 rounded-2xl bg-white p-2 sm:p-4 ring-1 ring-blue-50">
+                      <div className="text-[11px] text-gray-500">Tổng điểm các học kỳ</div>
                       <div className="mt-0.5 text-lg font-semibold text-[#2e77df]">
-                        {Number(detail.breakdown?.plus_points || 0)}
+                        {detail.breakdown?.child_total == null ? "—" : Number(detail.breakdown.child_total)}
                       </div>
+                      {detail.breakdown?.child_details?.map((item: { period_key: string; total_score: number }) => <div key={item.period_key} className="break-words text-[11px] text-gray-500">{item.period_key}: {item.total_score} điểm</div>)}
                     </div>
-                    <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
-                      <div className="text-[11px] text-gray-500">Điểm trừ</div>
+                    <div className="min-w-0 rounded-2xl bg-white p-2 sm:p-4 ring-1 ring-blue-50">
+                      <div className="text-[11px] text-gray-500">Điểm cộng, trừ năm học</div>
                       <div className="mt-0.5 text-lg font-semibold text-red-600">
-                        {Number(detail.breakdown?.minus_points || 0)}
+                        {detail.breakdown?.adjust_plus == null ? "—" : Number(detail.breakdown.adjust_plus) - Number(detail.breakdown.adjust_minus || 0)}
                       </div>
                     </div>
-                  </div>
-
-                  <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">
-                    <div className="text-[11px] text-gray-500">Tổng điểm</div>
-                    <div className="mt-0.5 text-2xl font-semibold text-gray-900">
-                      {Number(detail.breakdown?.total_score || 0)}
+                    <div className="min-w-0 rounded-2xl bg-white p-2 sm:p-4 ring-1 ring-blue-50">
+                      <div className="text-[11px] text-gray-500">Tổng điểm năm học</div>
+                      <div className="mt-0.5 break-words text-lg font-semibold text-gray-900">{Number(detail.breakdown?.total_score || 0)}</div>
                     </div>
                   </div>
 
@@ -393,7 +391,7 @@ export default function AdminYearSummary() {
                       disabled={savingAdj || !!closedAt}
                       className="mt-2 w-full rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-red-600 shadow-sm ring-1 ring-red-100 disabled:opacity-50"
                     >
-                      Xóa điều chỉnh
+                      Xóa điểm cộng, trừ
                     </button>
                   </div>
                 </div>

@@ -6,6 +6,11 @@ type PeriodSummaryRow = {
   score?: number
   rank?: number
   note?: string
+  week_total?: number
+  child_total?: number
+  adjust_plus?: number
+  adjust_minus?: number
+  child_details?: { period_key: string; total_score: number }[]
 }
 
 export type DutyPeriodSummary = {
@@ -46,6 +51,25 @@ function rowTotal(row?: PeriodSummaryRow | null) {
   return Number(row?.total_score ?? row?.score ?? 0)
 }
 
+export function periodScoreTiles(summary: DutyPeriodSummary | null, type: DutyPeriodSummary["period_type"]) {
+  const mine = summary?.my_summary
+  const label = periodLabel(type)
+  const available = summary?.period_type === type && mine != null
+  const show = (value: number | undefined) => available && value != null ? formatScore(value) : "—"
+  if (type === "week") return [
+    { label: "Điểm cộng", value: show(mine?.plus_points) },
+    { label: "Điểm trừ", value: available && mine?.minus_points != null ? formatScore(-Number(mine.minus_points)) : "—" },
+    { label: "Tổng điểm tuần", value: available ? formatScore(rowTotal(mine)) : "—" },
+  ]
+  const subtotal = type === "month" ? mine?.week_total : mine?.child_total
+  const adjustment = mine?.adjust_plus == null || mine?.adjust_minus == null ? undefined : Number(mine.adjust_plus) - Number(mine.adjust_minus)
+  return [
+    { label: type === "month" ? "Tổng điểm các tuần" : type === "semester" ? "Tổng điểm các tháng" : "Tổng điểm các học kỳ", value: show(subtotal) },
+    { label: `Điểm cộng, trừ ${label}`, value: show(adjustment) },
+    { label: `Tổng điểm ${label}`, value: available ? formatScore(rowTotal(mine)) : "—" },
+  ]
+}
+
 export default function DutyPeriodSummaryCard({
   title,
   summary,
@@ -79,25 +103,14 @@ export default function DutyPeriodSummaryCard({
       ) : (
         <div className="mt-4 space-y-4">
           <div className="grid grid-cols-3 gap-2">
-            <div className="rounded-2xl bg-slate-50 p-3">
-              <div className="text-[11px] text-gray-500">Điểm cộng</div>
-              <div className="mt-0.5 text-sm font-semibold text-[#2e77df]">
-                {formatScore(mine?.plus_points)}
+            {periodScoreTiles(summary, summary.period_type).map((tile) => (
+              <div key={tile.label} className="min-w-0 rounded-2xl bg-slate-50 p-2 sm:p-3">
+                <div className="text-[11px] text-gray-500">{tile.label}</div>
+                <div className="mt-0.5 break-words text-sm font-semibold text-gray-900">{tile.value}</div>
               </div>
-            </div>
-            <div className="rounded-2xl bg-slate-50 p-3">
-              <div className="text-[11px] text-gray-500">Điểm trừ</div>
-              <div className="mt-0.5 text-sm font-semibold text-red-600">
-                {Number(mine?.minus_points || 0) > 0 ? `-${mine?.minus_points}` : "0"}
-              </div>
-            </div>
-            <div className="rounded-2xl bg-slate-50 p-3">
-              <div className="text-[11px] text-gray-500">Tổng điểm {label}</div>
-              <div className="mt-0.5 text-sm font-semibold text-gray-900">
-                {formatScore(rowTotal(mine))}
-              </div>
-            </div>
+            ))}
           </div>
+          {mine?.child_details?.length ? <div className="text-xs text-gray-600">{mine.child_details.map((child) => <div key={child.period_key}>{child.period_key}: {child.total_score} điểm</div>)}</div> : null}
 
           <div className="rounded-2xl bg-slate-50 p-4">
             <div className="text-sm font-semibold text-gray-900">Thống kê {label}</div>
@@ -128,7 +141,7 @@ export default function DutyPeriodSummaryCard({
                       <div className="w-8 text-sm font-semibold text-gray-500">#{rank}</div>
                       <div className="min-w-0 flex-1">
                         <div className="text-[15px] font-semibold text-gray-900">{row.class_name}</div>
-                        {row.note ? <div className="text-xs font-semibold text-amber-700">{row.note}</div> : null}
+                        {row.note && !row.note.toUpperCase().includes("HẠNG CHÓT") ? <div className="text-xs font-semibold text-amber-700">{row.note}</div> : null}
                       </div>
                       <div className="text-[15px] font-semibold text-gray-900">
                         {formatScore(rowTotal(row))}

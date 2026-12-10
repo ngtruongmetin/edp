@@ -1929,8 +1929,8 @@ function exportExcelWorkbookForMonth(res, opts) {
       list.forEach((r) => {
         const row = ws.getRow(rowIndex++)
         row.getCell(1).value = String(r.class_name)
-        row.getCell(2).value = Number(r.week_total || 0)
-        row.getCell(3).value = Number(r.month_adjust_points || 0)
+        row.getCell(2).value = r.week_total == null ? null : Number(r.week_total)
+        row.getCell(3).value = r.month_adjust_points == null ? null : Number(r.month_adjust_points)
         row.getCell(4).value = Number(r.total_score || 0)
         row.getCell(5).value = Number(r.rank || 0)
         const note = String(r.note || "").toUpperCase()
@@ -2199,13 +2199,65 @@ function loadComputedPeriodSummary(periodType, key, cb) {
 
     loadAdjustments(config.adjustmentTable, config.keyField, key, (adjustErr, adjustments) => {
       if (adjustErr) return cb(adjustErr)
-      computePeriodFromWeeks(weekIds, adjustments, (computeErr, rawRows) => {
+      const compute = periodType === "month"
+        ? (done) => computePeriodFromWeeks(weekIds, adjustments, done)
+        : (done) => computeFromChildPeriods(periodType, meta, adjustments, done)
+      compute((computeErr, rawRows) => {
         if (computeErr) return cb(computeErr)
         const rows = config.transformRows(rawRows || [])
         cb(null, { meta, scores_by_grade: periodToRowsByGrade(rows) })
       })
     })
   })
+}
+
+function computeFromChildPeriods(periodType, meta, adjustments, cb) {
+  const childType = periodType === "semester" ? "month" : "semester"
+  const keys = [...new Set(periodType === "semester" ? meta.month_keys || [] : meta.semester_keys || [])]
+  if (!keys.length) return cb(new Error(periodType === "semester" ? "Học kỳ chưa có tháng để tính điểm" : "Năm học chưa có học kỳ để tính điểm"))
+  const totals = new Map()
+  const next = (index) => {
+    if (index === keys.length) {
+      for (const row of totals.values()) {
+        const adjustment = adjustments?.get(row.class_name)
+        row.adjust_plus = Number(adjustment?.plus_points || 0)
+        row.adjust_minus = Number(adjustment?.minus_points || 0)
+        row.adjust_reason = adjustment?.reason || ""
+        row.plus_points += row.adjust_plus
+        row.minus_points += row.adjust_minus
+        row.total_score = row.child_total + row.adjust_plus - row.adjust_minus
+      }
+      return cb(null, [...totals.values()])
+    }
+    loadComputedPeriodSummary(childType, keys[index], (err, result) => {
+      if (err) return cb(err)
+      for (const rows of Object.values(result.scores_by_grade)) {
+        for (const child of rows) {
+          let row = totals.get(child.class_name)
+          if (!row) {
+            row = { class_name: child.class_name, grade: Number(child.grade), child_total: 0, plus_points: 0, minus_points: 0, child_details: [] }
+            totals.set(child.class_name, row)
+          }
+          row.child_total += Number(child.total_score || 0)
+          row.plus_points += Number(child.plus_points || 0)
+          row.minus_points += Number(child.minus_points || 0)
+          row.child_details.push({ period_key: keys[index], total_score: Number(child.total_score || 0) })
+        }
+      }
+      next(index + 1)
+    })
+  }
+  next(0)
+}
+
+function computePeriodForDisplay(periodType, key, meta, adjustments, cb) {
+  if (meta?.closed_at) {
+    return loadPeriodScores(`${periodType}_scores`, `${periodType}_key`, key, cb)
+  }
+  if (periodType === "month") {
+    return computePeriodFromWeeks(meta.week_ids || [], adjustments, cb)
+  }
+  return computeFromChildPeriods(periodType, meta, adjustments, cb)
 }
 
 function loadComputedWeekSummary(weekId, cb) {
@@ -4645,11 +4697,13 @@ router.get(
 
       loadAdjustments("month_adjustments", "month_key", monthKey, (err, adjMap) => {
         if (err) return res.status(500).json({ error: err.message })
-        computePeriodFromWeeks(weekIds, adjMap, (err, rawRows) => {
+        computePeriodForDisplay("month", monthKey, meta, adjMap, (err, rawRows) => {
           if (err) return res.status(500).json({ error: err.message })
-          const rows = toMonthRows(rawRows)
+          const rows = meta?.closed_at ? rawRows : toMonthRows(rawRows)
           const row = (rows || []).find((r) => String(r.class_name).toUpperCase() === className)
           if (!row) return res.status(404).json({ error: "Class not found" })
+
+          if (meta?.closed_at) return res.json({ month_key: monthKey, week_ids: weekIds, breakdown: row, week_details: [] })
 
           const placeholders = weekIds.map(() => "?").join(",")
           db.all(
@@ -4723,9 +4777,9 @@ router.get(
 
       loadAdjustments("month_adjustments", "month_key", monthKey, (err, adjMap) => {
         if (err) return res.status(500).json({ error: err.message })
-        computePeriodFromWeeks(weekIds, adjMap, (err, rawRows) => {
+        computePeriodForDisplay("month", monthKey, meta, adjMap, (err, rawRows) => {
           if (err) return res.status(500).json({ error: err.message })
-          const rows = toMonthRows(rawRows)
+          const rows = meta?.closed_at ? rawRows : toMonthRows(rawRows)
           const byGrade = periodToRowsByGrade(rows)
           exportExcelWorkbookForMonth(res, {
             fileName: `ket_qua_thi_dua_thang_${monthKey.replace(/[\\/]/g, "-")}.xlsx`,
@@ -4899,7 +4953,7 @@ router.post(
             if (err2) return res.status(500).json({ error: err2.message })
             loadAdjustments("semester_adjustments", "semester_key", semesterKey, (err3, adjMap) => {
               if (err3) return res.status(500).json({ error: err3.message })
-              computePeriodFromWeeks(ids, adjMap, (err4, rows) => {
+              computeFromChildPeriods("semester", { month_keys: monthKeys }, adjMap, (err4, rows) => {
                 if (err4) return res.status(500).json({ error: err4.message })
                 res.json({
                   semester_key: semesterKey,
@@ -5014,7 +5068,7 @@ router.post(
             }
             loadAdjustments("semester_adjustments", "semester_key", semesterKey, (err2, adjMap) => {
               if (err2) return res.status(500).json({ error: err2.message })
-              computePeriodFromWeeks(ids, adjMap, (err3, rows) => {
+              computeFromChildPeriods("semester", { month_keys: monthKeys }, adjMap, (err3, rows) => {
                 if (err3) return res.status(500).json({ error: err3.message })
                 const rowsByGrade = periodToRowsByGrade(rows)
                 writePeriodScores("semester_scores", "semester_key", semesterKey, rowsByGrade, (err4) => {
@@ -5094,13 +5148,13 @@ router.get(
     const className = String(req.params.className || "").trim().toUpperCase()
     if (!semesterKey || !className) return res.status(400).json({ error: "Invalid request" })
 
-    loadPeriodSummary("semester_summaries", "semester_key", semesterKey, (err, meta) => {
+    loadSemesterSummary(semesterKey, (err, meta) => {
       if (err) return res.status(500).json({ error: err.message })
       const weekIds = meta?.week_ids || []
       if (!weekIds.length) return res.status(400).json({ error: "No weeks selected" })
       loadAdjustments("semester_adjustments", "semester_key", semesterKey, (err, adjMap) => {
         if (err) return res.status(500).json({ error: err.message })
-        computePeriodFromWeeks(weekIds, adjMap, (err, rows) => {
+        computePeriodForDisplay("semester", semesterKey, meta, adjMap, (err, rows) => {
           if (err) return res.status(500).json({ error: err.message })
           const row = (rows || []).find((r) => String(r.class_name).toUpperCase() === className)
           if (!row) return res.status(404).json({ error: "Class not found" })
@@ -5119,14 +5173,14 @@ router.get(
     const semesterKey = normalizeSemesterKey(req.params.semesterKey)
     if (!semesterKey) return res.status(400).json({ error: "Invalid semester_key" })
 
-    loadPeriodSummary("semester_summaries", "semester_key", semesterKey, (err, meta) => {
+    loadSemesterSummary(semesterKey, (err, meta) => {
       if (err) return res.status(500).json({ error: err.message })
       const weekIds = meta?.week_ids || []
       if (!weekIds.length) return res.status(400).json({ error: "No weeks selected" })
 
       loadAdjustments("semester_adjustments", "semester_key", semesterKey, (err, adjMap) => {
         if (err) return res.status(500).json({ error: err.message })
-        computePeriodFromWeeks(weekIds, adjMap, (err, rows) => {
+        computePeriodForDisplay("semester", semesterKey, meta, adjMap, (err, rows) => {
           if (err) return res.status(500).json({ error: err.message })
           const byGrade = periodToRowsByGrade(rows)
           const hkNumber = semesterKey.match(/HK([1-9])$/i)?.[1] || ""
@@ -5293,7 +5347,7 @@ router.post(
             if (err2) return res.status(500).json({ error: err2.message })
             loadAdjustments("year_adjustments", "year_key", yearKey, (err3, adjMap) => {
               if (err3) return res.status(500).json({ error: err3.message })
-              computePeriodFromWeeks(ids, adjMap, (err4, rows) => {
+              computeFromChildPeriods("year", { semester_keys: semesterKeys }, adjMap, (err4, rows) => {
                 if (err4) return res.status(500).json({ error: err4.message })
                 res.json({
                   year_key: yearKey,
@@ -5402,7 +5456,7 @@ router.post(
 
             loadAdjustments("year_adjustments", "year_key", yearKey, (err2, adjMap) => {
               if (err2) return res.status(500).json({ error: err2.message })
-              computePeriodFromWeeks(ids, adjMap, (err3, rows) => {
+              computeFromChildPeriods("year", { semester_keys: semesterKeys }, adjMap, (err3, rows) => {
                 if (err3) return res.status(500).json({ error: err3.message })
                 const rowsByGrade = periodToRowsByGrade(rows)
                 writePeriodScores("year_scores", "year_key", yearKey, rowsByGrade, (err4) => {
@@ -5477,13 +5531,13 @@ router.get(
     const className = String(req.params.className || "").trim().toUpperCase()
     if (!yearKey || !className) return res.status(400).json({ error: "Invalid request" })
 
-    loadPeriodSummary("year_summaries", "year_key", yearKey, (err, meta) => {
+    loadYearSummary(yearKey, (err, meta) => {
       if (err) return res.status(500).json({ error: err.message })
       const weekIds = meta?.week_ids || []
       if (!weekIds.length) return res.status(400).json({ error: "No weeks selected" })
       loadAdjustments("year_adjustments", "year_key", yearKey, (err, adjMap) => {
         if (err) return res.status(500).json({ error: err.message })
-        computePeriodFromWeeks(weekIds, adjMap, (err, rows) => {
+        computePeriodForDisplay("year", yearKey, meta, adjMap, (err, rows) => {
           if (err) return res.status(500).json({ error: err.message })
           const row = (rows || []).find((r) => String(r.class_name).toUpperCase() === className)
           if (!row) return res.status(404).json({ error: "Class not found" })
@@ -5502,14 +5556,14 @@ router.get(
     const yearKey = normalizeYearKey(req.params.yearKey)
     if (!yearKey) return res.status(400).json({ error: "Invalid year_key" })
 
-    loadPeriodSummary("year_summaries", "year_key", yearKey, (err, meta) => {
+    loadYearSummary(yearKey, (err, meta) => {
       if (err) return res.status(500).json({ error: err.message })
       const weekIds = meta?.week_ids || []
       if (!weekIds.length) return res.status(400).json({ error: "No weeks selected" })
 
       loadAdjustments("year_adjustments", "year_key", yearKey, (err, adjMap) => {
         if (err) return res.status(500).json({ error: err.message })
-        computePeriodFromWeeks(weekIds, adjMap, (err, rows) => {
+        computePeriodForDisplay("year", yearKey, meta, adjMap, (err, rows) => {
           if (err) return res.status(500).json({ error: err.message })
           const byGrade = periodToRowsByGrade(rows)
           exportExcelWorkbookForPeriod(res, {
