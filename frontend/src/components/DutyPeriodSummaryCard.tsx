@@ -65,7 +65,7 @@ export function periodScoreTiles(summary: DutyPeriodSummary | null, type: DutyPe
   const adjustment = mine?.adjust_plus == null || mine?.adjust_minus == null ? undefined : Number(mine.adjust_plus) - Number(mine.adjust_minus)
   return [
     { label: type === "month" ? "Tổng điểm các tuần" : type === "semester" ? "Tổng điểm các tháng" : "Tổng điểm các học kỳ", value: show(subtotal) },
-    { label: `Điểm cộng, trừ ${label}`, value: show(adjustment) },
+    { label: `Điểm phong trào ${label}`, value: show(adjustment) },
     { label: `Tổng điểm ${label}`, value: available ? formatScore(rowTotal(mine)) : "—" },
   ]
 }
@@ -85,9 +85,10 @@ export default function DutyPeriodSummaryCard({
       <div className="flex items-center gap-3">
         <div>
           <div className="text-sm font-semibold text-gray-900">{title}</div>
-          <div className="mt-0.5 text-xs text-gray-500">
-            {summary?.closed_at ? "Đã tổng kết" : "Dữ liệu tạm tính theo dữ liệu hiện tại"}
-          </div>
+          {summary && !loading && <div className={`mt-2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${summary.closed_at ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200" : "bg-amber-50 text-amber-800 ring-1 ring-amber-200"}`}>
+            <span aria-hidden="true" className={`h-1.5 w-1.5 rounded-full ${summary.closed_at ? "bg-emerald-600" : "bg-amber-500"}`} />
+            {summary.closed_at ? "Đã tổng kết" : "Dữ liệu tạm tính"}
+          </div>}
         </div>
         {mine?.rank ? (
           <div className="ml-auto rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-700">
@@ -111,18 +112,8 @@ export default function DutyPeriodSummaryCard({
             ))}
           </div>
 
-          <div className="rounded-2xl bg-slate-50 p-4">
-            <div className="text-sm font-semibold text-gray-900">Thống kê {label}</div>
-            <div className="mt-1 text-xs text-gray-600">
-              {summary.stats?.class_count || 0} lớp trong khối
-              {summary.stats?.week_count ? ` • ${summary.stats.week_count} tuần` : ""}
-              {summary.stats?.month_count ? ` • ${summary.stats.month_count} tháng` : ""}
-              {summary.stats?.semester_count ? ` • ${summary.stats.semester_count} học kỳ` : ""}
-            </div>
-          </div>
-
           <div>
-            <div className="text-sm font-semibold text-gray-900">Xếp hạng {label} (theo khối)</div>
+            <div className="text-sm font-semibold text-gray-900">Xếp hạng {label}</div>
             {ranking.length === 0 ? (
               <div className="mt-2 text-sm text-gray-600">Chưa có dữ liệu xếp hạng.</div>
             ) : (

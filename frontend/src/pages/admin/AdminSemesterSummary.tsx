@@ -157,7 +157,7 @@ export default function AdminSemesterSummary() {
       await preview()
       await openDetail(detailClass)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể lưu điểm cộng, trừ"))
+      toast.error(getApiErrorMessage(err, "Không thể lưu điểm phong trào"))
     } finally {
       setSavingAdj(false)
     }
@@ -165,7 +165,7 @@ export default function AdminSemesterSummary() {
 
   async function deleteAdjustment() {
     if (!detailClass || !semesterKey) return
-    if (!confirm("Xóa điểm cộng/trừ của lớp này?")) return
+    if (!confirm("Xóa điểm phong trào của lớp này?")) return
     setSavingAdj(true)
     try {
       await api.delete("/duty/admin/semester/adjustment", {
@@ -178,7 +178,7 @@ export default function AdminSemesterSummary() {
       await preview()
       await openDetail(detailClass)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể xóa điểm cộng, trừ"))
+      toast.error(getApiErrorMessage(err, "Không thể xóa điểm phong trào"))
     } finally {
       setSavingAdj(false)
     }
@@ -342,7 +342,7 @@ export default function AdminSemesterSummary() {
                       {detail.breakdown?.child_details?.map((item: { period_key: string; total_score: number }) => <div key={item.period_key} className="break-words text-[11px] text-gray-500">{item.period_key}: {item.total_score} điểm</div>)}
                     </div>
                     <div className="min-w-0 rounded-2xl bg-white p-2 sm:p-4 ring-1 ring-blue-50">
-                      <div className="text-[11px] text-gray-500">Điểm cộng, trừ học kỳ</div>
+                      <div className="text-[11px] text-gray-500">Điểm phong trào học kỳ</div>
                       <div className="mt-0.5 text-lg font-semibold text-red-600">
                         {detail.breakdown?.adjust_plus == null ? "—" : Number(detail.breakdown.adjust_plus) - Number(detail.breakdown.adjust_minus || 0)}
                       </div>
@@ -354,7 +354,7 @@ export default function AdminSemesterSummary() {
                   </div>
 
                   <div className="rounded-2xl bg-slate-50 p-4">
-                    <div className="text-sm font-semibold text-gray-900">Điểm cộng trừ riêng theo học kỳ</div>
+                    <div className="text-sm font-semibold text-gray-900">Điểm phong trào học kỳ</div>
                     <div className="mt-3 grid grid-cols-2 gap-3">
                       <div>
                         <div className="text-[11px] text-gray-500">Điểm cộng</div>
@@ -393,7 +393,7 @@ export default function AdminSemesterSummary() {
                       disabled={savingAdj || !!closedAt}
                       className="mt-2 w-full rounded-2xl bg-white px-4 py-2.5 text-sm font-semibold text-red-600 shadow-sm ring-1 ring-red-100 disabled:opacity-50"
                     >
-                      Xóa điểm cộng, trừ
+                      Xóa điểm phong trào
                     </button>
                   </div>
                 </div>

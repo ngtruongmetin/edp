@@ -1890,7 +1890,7 @@ function exportExcelWorkbookForMonth(res, opts) {
       ws.columns = [
         { header: "Lớp", key: "class_name", width: 10 },
         { header: "Tổng tuần", key: "week_total", width: 14 },
-        { header: "Cộng, trừ tháng", key: "month_adjust_points", width: 16 },
+        { header: "Điểm phong trào tháng", key: "month_adjust_points", width: 22 },
         { header: "Tổng điểm", key: "total_score", width: 14 },
         { header: "Xếp hạng", key: "rank", width: 10 },
         { header: "Ghi chú", key: "note", width: 20 },
@@ -1920,7 +1920,7 @@ function exportExcelWorkbookForMonth(res, opts) {
       }
 
       const headerRow = ws.getRow(4)
-      headerRow.values = ["Lớp", "Tổng tuần", "Cộng, trừ tháng", "Tổng điểm", "Xếp hạng", "Ghi chú"]
+      headerRow.values = ["Lớp", "Tổng tuần", "Điểm phong trào tháng", "Tổng điểm", "Xếp hạng", "Ghi chú"]
       headerRow.font = { ...baseFont, bold: true }
       headerRow.alignment = { horizontal: "center", vertical: "middle" }
       headerRow.height = 18
@@ -4575,7 +4575,7 @@ router.get(
       const ws = workbook.addWorksheet("Month Adjustments")
       ws.columns = [
         { header: "Lớp", key: "class_name", width: 18 },
-        { header: "Điểm cộng/trừ", key: "delta", width: 18 },
+        { header: "Điểm phong trào", key: "delta", width: 18 },
         { header: "Lý do", key: "reason", width: 36 },
       ]
       ws.addRow(["Nhập dữ liệu từ hàng 3", "Số dương: cộng; số âm: trừ", "Lý do (không bắt buộc)"])
