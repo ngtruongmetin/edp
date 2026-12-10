@@ -14,19 +14,19 @@ type ClassType = {
 }
 
 const shortcutItems = [
-  { label: "Quản lý lớp", hint: "Danh sách lớp và tài khoản", path: "/admin/classes" },
   { label: "Quản lý luật", hint: "Nhóm lỗi và điểm trừ", path: "/admin/rules" },
+  { label: "Quản lý lớp", hint: "Danh sách lớp và tài khoản", path: "/admin/classes" },
   { label: "Thời khóa biểu", hint: "Cấu hình lịch học", path: "/admin/timetable" },
   { label: "Quản lý thời gian", hint: "Tạo học kỳ và tháng", path: "/admin/time-management" },
   { label: "Lịch trực", hint: "Tạo tuần và phân công trực", path: "/admin/schedule" },
   { label: "Phiếu trực", hint: "Theo dõi phiếu đã tạo", path: "/admin/duty" },
-  { label: "Tổng kết tuần", hint: "Kết quả thi đua tuần", path: "/admin/weekly-summary" },
+  { label: "Minh chứng nghỉ học", hint: "Duyệt miễn trừ vắng có phép", path: "/admin/absence-evidences" },
   { label: "Thống kê vi phạm", hint: "Phân tích nề nếp theo tuần", path: "/admin/violation-statistics" },
+  { label: "Tổng kết tuần", hint: "Kết quả thi đua tuần", path: "/admin/weekly-summary" },
   { label: "Tổng kết tháng", hint: "Điểm thi đua theo tháng", path: "/admin/month-summary" },
   { label: "Tổng kết học kỳ", hint: "Báo cáo học kỳ", path: "/admin/semester-summary" },
   { label: "Tổng kết năm học", hint: "Báo cáo năm học", path: "/admin/year-summary" },
   { label: "Cấu hình hệ thống", hint: "AI và tham số hệ thống", path: "/admin/system-settings" },
-  { label: "Minh chứng nghỉ học", hint: "Duyệt miễn trừ vắng có phép", path: "/admin/absence-evidences" },
 ]
 
 export default function AdminDashboard() {
@@ -102,8 +102,10 @@ export default function AdminDashboard() {
               </div>
             </div>
 
-            <div className="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-              {shortcutItems.map((item) => (
+            <div className="mt-5 space-y-3">
+              {[shortcutItems.slice(0, 2), shortcutItems.slice(2, 5), shortcutItems.slice(5, 8), shortcutItems.slice(8, 12), shortcutItems.slice(12)].map((group, index) => (
+              <div key={index} className={`grid grid-cols-1 gap-3 ${index === 3 ? "md:grid-cols-4" : index === 4 ? "" : index === 0 ? "md:grid-cols-2" : "md:grid-cols-3"}`}>
+              {group.map((item) => (
                 <button
                   key={item.path}
                   type="button"
@@ -111,8 +113,10 @@ export default function AdminDashboard() {
                   className="rounded-[24px] border border-white/70 bg-white/78 px-4 py-4 text-left shadow-[0_16px_30px_rgba(15,23,42,0.06)] transition duration-200 hover:-translate-y-0.5 hover:bg-white active:scale-[0.99]"
                 >
                   <div className="text-sm font-semibold text-slate-900">{item.label}</div>
-                  <div className="mt-2 text-xs leading-5 text-slate-500">{item.hint}</div>
+                  <div className="mt-2 hidden text-xs leading-5 text-slate-500 sm:block">{item.hint}</div>
                 </button>
+              ))}
+              </div>
               ))}
             </div>
           </div>

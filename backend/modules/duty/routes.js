@@ -4722,7 +4722,7 @@ router.get(
           const row = (rows || []).find((r) => String(r.class_name).toUpperCase() === className)
           if (!row) return res.status(404).json({ error: "Class not found" })
 
-          if (meta?.closed_at) return res.json({ month_key: monthKey, week_ids: weekIds, breakdown: row, week_details: [] })
+          if (meta?.closed_at && row.week_total == null) return res.json({ month_key: monthKey, week_ids: weekIds, breakdown: row, week_details: [] })
 
           const placeholders = weekIds.map(() => "?").join(",")
           db.all(
@@ -4753,7 +4753,7 @@ router.get(
                     month_key: monthKey,
                     week_ids: weekIds,
                     breakdown: row,
-                    week_details: details,
+                    week_details: meta?.closed_at && Math.abs(details.reduce((sum, item) => sum + item.score, 0) - row.week_total) > 1e-9 ? [] : details,
                   })
                 }
 
