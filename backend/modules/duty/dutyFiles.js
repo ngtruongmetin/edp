@@ -3,7 +3,7 @@ const fs = require("fs")
 const path = require("path")
 
 const DUTY_EVIDENCE_LIMIT = 10
-const DUTY_EVIDENCE_MAX_BYTES = 1536 * 1024
+const DUTY_EVIDENCE_MAX_BYTES = 5 * 1024 * 1024
 const DUTY_EVIDENCE_DIRECTORY = path.join(__dirname, "..", "..", "assets", "duty-evidences")
 const DUTY_SIGNATURE_DIRECTORY = path.join(__dirname, "..", "..", "assets", "duty-signatures")
 const DUTY_EVIDENCE_TYPES = new Map([

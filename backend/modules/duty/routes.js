@@ -37,6 +37,7 @@ const {
 const { verifyClassPin } = require("./pinVerification")
 
 const router = express.Router()
+const DUTY_SIGNATURE_MAX_BYTES = 1536 * 1024
 router.use((req, res, next) => {
   syncAllWeekStatuses((error) => next(error || undefined))
 })
@@ -92,7 +93,7 @@ function uploadDutyEvidenceImages(req, res, next) {
     removeDutyEvidenceFiles(Array.isArray(req.files) ? req.files : [])
     if (error instanceof multer.MulterError) {
       if (error.code === "LIMIT_FILE_SIZE") {
-        return res.status(400).json({ error: "Mỗi ảnh minh chứng không được vượt quá 1.5 MB." })
+        return res.status(400).json({ error: "Mỗi ảnh minh chứng không được vượt quá 5 MB." })
       }
       if (error.code === "LIMIT_FILE_COUNT" || error.code === "LIMIT_UNEXPECTED_FILE") {
         return res.status(400).json({ error: `Mỗi lần chỉ được thêm tối đa ${DUTY_EVIDENCE_LIMIT} ảnh minh chứng.` })
@@ -115,7 +116,7 @@ const dutySignatureUpload = multer({
       callback(null, `duty-${Date.now()}-${crypto.randomUUID()}.${extension || "upload"}`)
     },
   }),
-  limits: { files: 1, fileSize: DUTY_EVIDENCE_MAX_BYTES },
+  limits: { files: 1, fileSize: DUTY_SIGNATURE_MAX_BYTES },
   fileFilter: (req, file, callback) => {
     if (!DUTY_EVIDENCE_TYPES.has(String(file.mimetype || "").toLowerCase())) {
       return callback(dutyEvidenceError(400, "Ảnh xác nhận chỉ hỗ trợ JPG, PNG hoặc WebP."))

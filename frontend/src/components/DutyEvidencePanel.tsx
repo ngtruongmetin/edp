@@ -22,7 +22,7 @@ type Props = {
 }
 
 const MAX_IMAGES = 10
-const MAX_FILE_BYTES = 1536 * 1024
+const MAX_FILE_BYTES = 5 * 1024 * 1024
 const ACCEPTED_TYPES = new Set(["image/jpeg", "image/png", "image/webp"])
 
 function attachmentUiId(attachment: DutyOfflineAttachment) {
@@ -103,7 +103,7 @@ export default function DutyEvidencePanel({ session, sessionId, readOnly = false
       (file) => !ACCEPTED_TYPES.has(file.type) || file.size > MAX_FILE_BYTES,
     )
     if (invalidFile) {
-      toast.error("Chỉ hỗ trợ ảnh JPG, PNG, WebP tối đa 1.5 MB")
+      toast.error("Chỉ hỗ trợ ảnh JPG, PNG, WebP tối đa 5 MB")
       return
     }
 
