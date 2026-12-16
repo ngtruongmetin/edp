@@ -87,10 +87,12 @@ function uploadDutyEvidenceImages(req, res, next) {
       if (!req.files?.length) {
         return res.status(400).json({ error: "Vui lòng chọn ít nhất một ảnh minh chứng." })
       }
+      console.info("[duty-evidence-upload] received", JSON.stringify({ session_id: req.params.id, role: req.session.user?.role, class_name: req.session.user?.class_name, file_count: req.files.length, files: req.files.map(({ mimetype, size }) => ({ mime_type: mimetype, bytes: size })) }))
       return next()
     }
 
     removeDutyEvidenceFiles(Array.isArray(req.files) ? req.files : [])
+    console.warn("[duty-evidence-upload] rejected", JSON.stringify({ session_id: req.params.id, role: req.session.user?.role, class_name: req.session.user?.class_name, error: error.message, code: error.code || null }))
     if (error instanceof multer.MulterError) {
       if (error.code === "LIMIT_FILE_SIZE") {
         return res.status(400).json({ error: "Mỗi ảnh minh chứng không được vượt quá 5 MB." })
