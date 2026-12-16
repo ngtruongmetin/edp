@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import toast from "react-hot-toast"
 
 import { api } from "../api/api"
@@ -34,7 +34,6 @@ function attachmentUiId(attachment: DutyOfflineAttachment) {
 
 export default function DutyEvidencePanel({ session, sessionId, readOnly = false, onSessionChanged }: Props) {
   const dutyOffline = useOptionalDutyOffline()
-  const fileInputRef = useRef<HTMLInputElement | null>(null)
   const [images, setImages] = useState<DutyEvidenceImage[]>([])
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
@@ -165,22 +164,21 @@ export default function DutyEvidencePanel({ session, sessionId, readOnly = false
         </div>
         {!readOnly && (
           <>
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              multiple
-              className="sr-only"
-              onChange={(event) => void handleFileSelection(event)}
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              disabled={uploading || loading || images.length >= MAX_IMAGES}
-              className="min-h-10 rounded-xl bg-[#2e77df] px-3 text-sm font-semibold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-50"
+            <label
+              aria-disabled={uploading || images.length >= MAX_IMAGES}
+              className={`relative inline-flex min-h-10 items-center justify-center overflow-hidden rounded-xl bg-[#2e77df] px-3 text-sm font-semibold text-white shadow-sm transition active:scale-[0.98] ${uploading || images.length >= MAX_IMAGES ? "cursor-not-allowed opacity-50" : "cursor-pointer"}`}
             >
               {uploading ? "Đang thêm" : "Thêm ảnh"}
-            </button>
+              <input
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                multiple
+                disabled={uploading || images.length >= MAX_IMAGES}
+                aria-label="Chọn ảnh minh chứng"
+                className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+                onChange={(event) => void handleFileSelection(event)}
+              />
+            </label>
           </>
         )}
       </div>
