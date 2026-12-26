@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useOutletContext } from "react-router-dom"
 import toast from "react-hot-toast"
 
@@ -72,6 +72,7 @@ export default function BanCanSuDashboard() {
   const [loading, setLoading] = useState(true)
   const [summary, setSummary] = useState<DutyPeriodSummary | null>(null)
   const [summaryLoading, setSummaryLoading] = useState(false)
+  const summaryRequestRef = useRef(0)
 
   const [detailId, setDetailId] = useState<number | null>(null)
   const [detail, setDetail] = useState<any>(null)
@@ -226,28 +227,34 @@ export default function BanCanSuDashboard() {
   }
 
   async function loadWeekSummary(id: number) {
+    const requestId = ++summaryRequestRef.current
     try {
       setSummaryLoading(true)
       const res = await api.get(`/duty/ban_can_su/week/${id}/summary`)
-      setSummary(res.data)
+      if (requestId === summaryRequestRef.current) setSummary(res.data)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể tải tổng kết tuần"))
-      setSummary(null)
+      if (requestId === summaryRequestRef.current) {
+        toast.error(getApiErrorMessage(err, "Không thể tải tổng kết tuần"))
+        setSummary(null)
+      }
     } finally {
-      setSummaryLoading(false)
+      if (requestId === summaryRequestRef.current) setSummaryLoading(false)
     }
   }
 
   async function loadPeriodSummary(type: "month" | "semester" | "year", key: string) {
+    const requestId = ++summaryRequestRef.current
     try {
       setSummaryLoading(true)
       const res = await api.get(`/duty/ban_can_su/${type}/${encodeURIComponent(key)}/summary`)
-      setSummary(res.data)
+      if (requestId === summaryRequestRef.current) setSummary(res.data)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể tải tổng kết"))
-      setSummary(null)
+      if (requestId === summaryRequestRef.current) {
+        toast.error(getApiErrorMessage(err, "Không thể tải tổng kết"))
+        setSummary(null)
+      }
     } finally {
-      setSummaryLoading(false)
+      if (requestId === summaryRequestRef.current) setSummaryLoading(false)
     }
   }
 

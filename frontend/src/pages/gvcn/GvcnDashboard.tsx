@@ -269,6 +269,7 @@ export default function GvcnDashboard() {
 
   const [summary, setSummary] = useState<DutyPeriodSummary | null>(null)
   const [summaryLoading, setSummaryLoading] = useState(false)
+  const summaryRequestRef = useRef(0)
   const [aiReport, setAiReport] = useState<GvcnAiReport | null>(null)
   const [aiDialogOpen, setAiDialogOpen] = useState(false)
   const [aiLoading, setAiLoading] = useState(false)
@@ -431,29 +432,35 @@ export default function GvcnDashboard() {
   }
 
   async function loadWeekSummary(id: number) {
+    const requestId = ++summaryRequestRef.current
     try {
       setSummaryLoading(true)
       const res = await api.get(`/duty/gvcn/week/${id}/summary`)
-      setSummary(res.data)
+      if (requestId === summaryRequestRef.current) setSummary(res.data)
     } catch (err: any) {
       console.error(err)
-      const msg = err?.response?.data?.error || "Không thể tải xếp hạng tuần"
-      toast.error(msg)
+      if (requestId === summaryRequestRef.current) {
+        const msg = err?.response?.data?.error || "Không thể tải xếp hạng tuần"
+        toast.error(msg)
+      }
     } finally {
-      setSummaryLoading(false)
+      if (requestId === summaryRequestRef.current) setSummaryLoading(false)
     }
   }
 
   async function loadPeriodSummary(type: "month" | "semester" | "year", key: string) {
+    const requestId = ++summaryRequestRef.current
     try {
       setSummaryLoading(true)
       const res = await api.get(`/duty/gvcn/${type}/${encodeURIComponent(key)}/summary`)
-      setSummary(res.data)
+      if (requestId === summaryRequestRef.current) setSummary(res.data)
     } catch (err) {
-      toast.error(getApiErrorMessage(err, "Không thể tải tổng kết"))
-      setSummary(null)
+      if (requestId === summaryRequestRef.current) {
+        toast.error(getApiErrorMessage(err, "Không thể tải tổng kết"))
+        setSummary(null)
+      }
     } finally {
-      setSummaryLoading(false)
+      if (requestId === summaryRequestRef.current) setSummaryLoading(false)
     }
   }
 

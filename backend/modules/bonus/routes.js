@@ -373,8 +373,11 @@ function parseSoDauBaiBuffer(buf) {
 
 function parseTimetableBuffer(buf) {
   const workbook = xlsx.read(buf, { type: "buffer" })
-  const sheet = workbook.Sheets[workbook.SheetNames[0]]
-  if (!sheet) throw new Error("No sheet")
+  const sheetName = workbook.SheetNames.find(
+    (name) => name.trim().toLowerCase() === "tkblop_sc",
+  )
+  const sheet = sheetName ? workbook.Sheets[sheetName] : null
+  if (!sheet) throw new Error("Không tìm thấy sheet TKBLop_SC trong file Excel")
 
   const applyCell =
     cell(sheet, "I5") ?? cell(sheet, "J5") ?? cell(sheet, "K5") ?? cell(sheet, "L5")
@@ -482,7 +485,7 @@ router.get(
   async (req, res) => {
     try {
       const workbook = new ExcelJS.Workbook()
-      const sheet = workbook.addWorksheet("Timetable")
+      const sheet = workbook.addWorksheet("TKBLop_SC")
       sheet.getCell("A1").value = "Template thoi khoa bieu"
       sheet.getCell("I5").value = "01/09/2026"
       sheet.getRow(9).values = ["Lop", "Buoi", "Tiet", "Thu 2", "Thu 3", "Thu 4", "Thu 5", "Thu 6", "Thu 7"]
@@ -564,7 +567,7 @@ router.post(
     try {
       parsed = parseTimetableBuffer(buf)
     } catch (err) {
-      return res.status(400).json({ error: "Invalid timetable" })
+      return res.status(400).json({ error: err?.message || "Invalid timetable" })
     }
 
     const effectiveDate = parsed.effective_date
