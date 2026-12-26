@@ -10,6 +10,7 @@ edp-api.workspace = true
 edp-core.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+gpui-component.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }

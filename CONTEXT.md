@@ -269,3 +269,122 @@ WebAuthn relying-party values, or account/PIN defaults in source, documentation,
 logs, or frontend bundles. Production WebAuthn needs an HTTPS public origin and
 a relying-party ID matching that domain.
 
+## Rust Core Desktop Handoff (2026-12-26)
+
+### Branch And Git State
+
+- Active branch: `feat/rust-core`.
+- Baseline Rust workspace and initial GPUI schedule shell are committed as
+  `a57a5ad` (`feat(rust-core): add Rust workspace and GPUI schedule shell`).
+- The current desktop/API/UI work is intentionally uncommitted. Do not discard,
+  stage, commit, or amend it; inspect `git status` before continuing.
+
+### Rust Workspace
+
+The root Cargo workspace currently contains:
+
+- `crates/edp-core`: schedule DTOs and duty operation queue transitions/retry.
+- `crates/edp-api`: REST client for login, session, classes, profile, password/PIN
+  updates, logout, and public schedule.
+- `crates/edp-sync`: selects due operations and preserves order per duty session.
+- `crates/edp-mobile-ffi`: UniFFI queue transition exports; no mobile app projects
+  or generated Kotlin/Swift bindings exist yet.
+- `apps/desktop-gpui`: native GPUI login, account-update dialogs, and schedule
+  slice. `src/ui.rs` owns EDP design tokens, native theme setup, and bundled
+  frontend assets; `src/components.rs` owns shared header, field, card, modal,
+  status, and schedule-column presentation.
+
+GPUI is pinned through Cargo to `gpui`/`gpui_platform` 0.3. The desktop app also
+uses `gpui-component` 1.1 with its GPUI 0.3 feature for text inputs and buttons.
+On Windows, the session cookie is stored through Windows Credential Manager.
+Non-Windows desktop builds still use process-only in-memory session storage.
+
+### Desktop Behavior Implemented
+
+- Login role choices: `admin`, `gvcn`, `ban_can_su`, `co_do`.
+- Class login loads public `/api/classes` into a searchable keyboard-navigable
+  selector; admin login uses username/password. Password visibility can be
+  toggled without changing the submitted value.
+- Startup checks `/api/auth/me` and restores the saved server session.
+- First-login password change is required when the login API says it is needed.
+- First-login `ban_can_su` flow also requires changing its six-digit PIN.
+- The schedule screen displays `/api/schedule/all`, supports week selection,
+  reload, and logout, and groups assignments into grade 10/11/12 columns.
+- The window title is `EduDiscipline Platform`. The native UI uses the existing
+  web palette, Be Vietnam Pro theme family, EDP logo asset, shared design tokens,
+  and reusable GPUI presentation components.
+- Backend remains authoritative. Native Passkey and full offline duty editing
+  are not part of this desktop slice.
+
+### API And Verification State
+
+The EDP Docker stack was confirmed running on 2026-12-25, with backend at
+`http://127.0.0.1:3000`, frontend at port `5173`, and PostgreSQL healthy on
+`5432`. Public runtime checks returned 41 classes and 4 schedule weeks;
+unauthenticated `/api/auth/me` returned `401` as expected.
+
+An optional live API smoke test is in `crates/edp-api/tests/live_backend.rs`.
+Run it against the local backend with:
+
+```powershell
+$env:EDP_API_BASE_URL = "http://127.0.0.1:3000/api"
+cargo test -p edp-api --test live_backend -- --nocapture
+```
+
+Live API checks exercised successful local login, `/api/auth/me`, schedule load,
+and logout for `admin`, `gvcn`, `ban_can_su`, and `co_do`; each session returned
+four schedule weeks. Credentials are not stored in this document or source.
+The desktop admin session was also verified to restore after restart, load the
+schedule, and clear on logout. Do not inspect `.env` to obtain credentials.
+
+Screenshot comparison was performed against the running web login, schedule,
+password-change, and PIN-change screens, and native screenshots were captured
+with Windows window capture. The GPUI login and schedule have been ported toward
+the web layout, colors, logo, and component sizing. Password/PIN screenshots
+were captured using a temporary debug-only screen preview; that preview hook was
+removed before the final build. No password or PIN change request was submitted.
+
+The following checks passed on 2026-12-26:
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo check --workspace --all-targets
+```
+
+The authenticated smoke test used local credentials supplied interactively by
+the developer; do not repeat credentials in prompts, docs, shell history, or
+logs.
+
+### Next Work
+
+1. Continue native visual/interaction verification against the web: test role and
+   searchable class selection by mouse and keyboard, week changes, password
+   visibility, focus/hover/disabled/loading/error states, schedule reload, and
+   logout. Do not submit password/PIN changes to real accounts during visual QA.
+2. Check and, if needed, align assignment sorting with `frontend/src/pages/Schedule.tsx`;
+   the web sorts assignments within grades while the current native screen keeps
+   backend order.
+3. Preserve API payloads, session compatibility, and all current uncommitted
+   changes. Keep Passkey and full offline duty editing out of scope.
+
+### Next Chat Prompt
+
+```text
+Continue the EDP Rust desktop work in C:\Users\DDEVT\Desktop\edp. Read AGENTS.md
+and the Rust Core Desktop Handoff section at the end of CONTEXT.md, then inspect
+git status. Stay on feat/rust-core and preserve all current uncommitted work.
+The GPUI login, account-update dialogs, and schedule UI have been ported toward
+the existing web design and screenshot-compared. The local EDP stack is expected
+at backend 127.0.0.1:3000, frontend 5173, PostgreSQL 5432.
+
+Continue by verifying role/class/week selection, keyboard navigation, password
+visibility, focus/hover/disabled/loading/error states, reload, and logout against
+the real app/backend. Check assignment ordering against frontend/src/pages/Schedule.tsx
+and fix any reproducible mismatch. Do not submit password/PIN changes during QA.
+Never inspect or expose .env secrets; use only credentials I enter in the app if
+needed. Run cargo fmt --all -- --check, cargo test --workspace, cargo clippy
+--workspace --all-targets -- -D warnings, and cargo check --workspace --all-targets.
+Do not commit. Keep native Passkey and full offline duty editing out of scope.
+```
+

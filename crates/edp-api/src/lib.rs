@@ -15,6 +15,8 @@ pub enum ApiError {
     Server { status: StatusCode, message: String },
     #[error("session store failed: {0}")]
     SessionStore(String),
+    #[error("API runtime failed: {0}")]
+    Runtime(String),
 }
 
 pub trait SessionStore: Send + Sync {
@@ -52,6 +54,7 @@ pub struct ApiClient {
     base_url: String,
     client: Client,
     sessions: Arc<dyn SessionStore>,
+    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -85,6 +88,18 @@ pub struct User {
     pub username: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct ClassOption {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct AccountProfile {
+    pub role: String,
+    pub password_changed: bool,
+}
+
 #[derive(Deserialize)]
 struct WeeksResponse {
     weeks: Vec<ScheduleWeek>,
@@ -97,10 +112,15 @@ impl ApiClient {
             return Err(ApiError::InvalidBaseUrl(base_url.to_owned()));
         }
         let client = Client::builder().build()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| ApiError::Runtime(error.to_string()))?;
         Ok(Self {
             base_url: base_url.to_owned(),
             client,
             sessions,
+            runtime: Arc::new(runtime),
         })
     }
 
@@ -137,6 +157,48 @@ impl ApiClient {
         self.get("/auth/me").await
     }
 
+    pub async fn classes(&self) -> Result<Vec<ClassOption>, ApiError> {
+        self.get("/classes").await
+    }
+
+    pub async fn account_profile(&self) -> Result<AccountProfile, ApiError> {
+        self.get("/account/profile").await
+    }
+
+    pub async fn change_password(
+        &self,
+        old_password: &str,
+        new_password: &str,
+        confirm_password: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.post(
+            "/account/change-password",
+            &serde_json::json!({
+                "old_password": old_password,
+                "new_password": new_password,
+                "confirm_password": confirm_password,
+            }),
+        )
+        .await
+    }
+
+    pub async fn change_pin(
+        &self,
+        old_pin: &str,
+        new_pin: &str,
+        confirm_pin: &str,
+    ) -> Result<serde_json::Value, ApiError> {
+        self.post(
+            "/account/change-pin",
+            &serde_json::json!({
+                "old_pin": old_pin,
+                "new_pin": new_pin,
+                "confirm_pin": confirm_pin,
+            }),
+        )
+        .await
+    }
+
     pub async fn logout(&self) -> Result<(), ApiError> {
         let result: Result<serde_json::Value, ApiError> =
             self.post("/auth/logout", &serde_json::json!({})).await;
@@ -149,7 +211,19 @@ impl ApiClient {
         Ok(response.weeks)
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+    async fn get<T: DeserializeOwned + Send + 'static>(&self, path: &str) -> Result<T, ApiError> {
+        let api = self.clone();
+        let path = path.to_owned();
+        self.runtime
+            .spawn(async move { api.get_inner(&path).await })
+            .await
+            .map_err(|error| ApiError::Runtime(error.to_string()))?
+    }
+
+    async fn get_inner<T: DeserializeOwned + Send + 'static>(
+        &self,
+        path: &str,
+    ) -> Result<T, ApiError> {
         let mut request = self.client.get(format!("{}{path}", self.base_url));
         if let Some(cookie) = self
             .sessions
@@ -163,10 +237,25 @@ impl ApiClient {
         self.decode(response).await
     }
 
-    async fn post<T: DeserializeOwned, B: Serialize>(
+    async fn post<T: DeserializeOwned + Send + 'static, B: Serialize>(
         &self,
         path: &str,
         body: &B,
+    ) -> Result<T, ApiError> {
+        let api = self.clone();
+        let path = path.to_owned();
+        let body =
+            serde_json::to_value(body).map_err(|error| ApiError::Runtime(error.to_string()))?;
+        self.runtime
+            .spawn(async move { api.post_inner(&path, &body).await })
+            .await
+            .map_err(|error| ApiError::Runtime(error.to_string()))?
+    }
+
+    async fn post_inner<T: DeserializeOwned + Send + 'static>(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
     ) -> Result<T, ApiError> {
         let mut request = self
             .client
@@ -254,5 +343,27 @@ mod tests {
             serde_json::to_value(payload).unwrap(),
             serde_json::json!({ "role": "co_do", "class_name": "12A1", "password": "secret" })
         );
+    }
+
+    #[test]
+    fn public_class_and_account_profile_payloads_deserialize() {
+        let classes: Vec<ClassOption> = serde_json::from_value(serde_json::json!([
+            { "id": 12, "name": "10A1" },
+            { "id": 13, "name": "10A2" }
+        ]))
+        .unwrap();
+        assert_eq!(classes[0].name, "10A1");
+        assert_eq!(classes[1].id, 13);
+
+        let profile: AccountProfile = serde_json::from_value(serde_json::json!({
+            "id": 88,
+            "class_id": 12,
+            "role": "co_do",
+            "password_changed": false,
+            "created_at": "2026-12-25T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(profile.role, "co_do");
+        assert!(!profile.password_changed);
     }
 }
