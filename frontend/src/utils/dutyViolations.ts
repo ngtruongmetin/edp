@@ -20,6 +20,10 @@ export function effectiveViolationScore(violation: DutyViolation) {
   return Number(violation.score_delta || 0) * effectiveViolationQuantity(violation)
 }
 
+export function totalDutyScore(violationScore: number, bonusPoints: number) {
+  return Number((violationScore + bonusPoints).toFixed(1))
+}
+
 export function violationQuantityLabel(violation: DutyViolation) {
   const effective = effectiveViolationQuantity(violation)
   const exempted = exemptedViolationQuantity(violation)

@@ -8,7 +8,7 @@ import DutyEvidencePanel from "../../components/DutyEvidencePanel"
 import SignatureDisplay from "../../components/SignatureDisplay"
 import RuleSelector from "../../components/RuleSelector"
 import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from "../../utils/dutyFormat"
-import { effectiveViolationScore, violationQuantityLabel } from "../../utils/dutyViolations"
+import { effectiveViolationScore, totalDutyScore, violationQuantityLabel } from "../../utils/dutyViolations"
 import { localISODate } from "../../utils/dateLocal"
 import { usePageTitle } from "../../utils/usePageTitle"
 
@@ -1287,7 +1287,7 @@ export default function AdminDutyManage() {
                       0,
                     )
                     const bonus = Number(detail.session?.bonus_points || 0)
-                    const total = vio + bonus
+                    const total = totalDutyScore(vio, bonus)
                     const minScore = detail.session?.bonus_min_score
                     return (
                       <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-50">

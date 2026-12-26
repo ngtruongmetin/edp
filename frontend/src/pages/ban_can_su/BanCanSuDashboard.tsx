@@ -11,7 +11,7 @@ import AbsenceEvidencePanel from "../../components/AbsenceEvidencePanel"
 import DutyPeriodSelector, { type DutyPeriodTree } from "../../components/DutyPeriodSelector"
 import DutyPeriodSummaryCard, { periodScoreTiles, type DutyPeriodSummary } from "../../components/DutyPeriodSummaryCard"
 import { formatDutyStatus } from "../../utils/dutyFormat"
-import { effectiveViolationScore, violationQuantityLabel } from "../../utils/dutyViolations"
+import { effectiveViolationScore, totalDutyScore, violationQuantityLabel } from "../../utils/dutyViolations"
 import { getApiErrorMessage } from "../../utils/getApiErrorMessage"
 import { buildDashboardCacheKey, getCachedDashboard, setCachedDashboard } from "../../utils/offlineCache"
 import { usePageTitle } from "../../utils/usePageTitle"
@@ -474,7 +474,7 @@ export default function BanCanSuDashboard() {
                     0,
                   )
                   const bonus = Number(detail.session?.bonus_points || 0)
-                  const total = vio + bonus
+                  const total = totalDutyScore(vio, bonus)
                   return (
                     <div className="grid grid-cols-3 gap-2">
                       <div className="rounded-2xl bg-slate-50 p-3">

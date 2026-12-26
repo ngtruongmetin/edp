@@ -13,7 +13,7 @@ import DutyPeriodSummaryCard, { periodScoreTiles, type DutyPeriodSummary } from 
 import GvcnWeeklyAiReportModal from "../../components/gvcn/GvcnWeeklyAiReportModal"
 import { GVCN_WEEKLY_SUMMARY_TASK, requestGvcnAiReport, type GvcnAiReport } from "../../services/gvcnAiAssistant"
 import { formatDutyStatus } from "../../utils/dutyFormat"
-import { effectiveViolationScore, violationQuantityLabel } from "../../utils/dutyViolations"
+import { effectiveViolationScore, totalDutyScore, violationQuantityLabel } from "../../utils/dutyViolations"
 import { getApiErrorMessage } from "../../utils/getApiErrorMessage"
 import { buildDashboardCacheKey, getCachedDashboard, setCachedDashboard } from "../../utils/offlineCache"
 import { usePageTitle } from "../../utils/usePageTitle"
@@ -732,7 +732,7 @@ export default function GvcnDashboard() {
                     0,
                   )
                   const bonus = Number(detail.session?.bonus_points || 0)
-                  const total = vio + bonus
+                  const total = totalDutyScore(vio, bonus)
                   return (
                     <div className="grid grid-cols-3 gap-2">
                       <div className="rounded-2xl bg-slate-50 p-3">

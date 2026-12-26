@@ -12,6 +12,7 @@ import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from ".
 import { usePageTitle } from "../../utils/usePageTitle"
 import { useDutyOffline } from "../../offline/duty/DutyOfflineContext"
 import type { OfflineDutySession } from "../../offline/duty/types"
+import { totalDutyScore } from "../../utils/dutyViolations"
 
 type Assignment = {
   red_class: string
@@ -193,7 +194,7 @@ export default function CoDoDashboard() {
         red_class: item.redClass,
         duty_class: item.dutyClass,
         status: item.status,
-        total_score: item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0) + item.bonusPoints,
+        total_score: totalDutyScore(item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0), item.bonusPoints),
         violation_score: item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0),
         bonus_points: item.bonusPoints,
       }))
@@ -498,7 +499,7 @@ export default function CoDoDashboard() {
                       0,
                     )
                     const bonus = Number(detail.session?.bonus_points || 0)
-                    const total = vio + bonus
+                    const total = totalDutyScore(vio, bonus)
                     return (
                       <div className="grid grid-cols-3 gap-2">
                         <div className="rounded-2xl bg-slate-50 p-3">
