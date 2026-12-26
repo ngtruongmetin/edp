@@ -310,6 +310,8 @@ Non-Windows desktop builds still use process-only in-memory session storage.
 - First-login `ban_can_su` flow also requires changing its six-digit PIN.
 - The schedule screen displays `/api/schedule/all`, supports week selection,
   reload, and logout, and groups assignments into grade 10/11/12 columns.
+- The public Landing screen is intentionally minimal: EDP identity, one short
+  description, and Login/Schedule actions. It does not fetch dashboard previews.
 - The window title is `EduDiscipline Platform`. The native UI uses the existing
   web palette, Be Vietnam Pro theme family, EDP logo asset, shared design tokens,
   and reusable GPUI presentation components.
@@ -356,7 +358,7 @@ The authenticated smoke test used local credentials supplied interactively by
 the developer; do not repeat credentials in prompts, docs, shell history, or
 logs.
 
-### Next Work
+### Previous Desktop Follow-up (superseded)
 
 1. Continue native visual/interaction verification against the web: test role and
    searchable class selection by mouse and keyboard, week changes, password
@@ -368,7 +370,7 @@ logs.
 3. Preserve API payloads, session compatibility, and all current uncommitted
    changes. Keep Passkey and full offline duty editing out of scope.
 
-### Next Chat Prompt
+### Previous Chat Prompt (superseded)
 
 ```text
 Continue the EDP Rust desktop work in C:\Users\DDEVT\Desktop\edp. Read AGENTS.md
@@ -386,5 +388,54 @@ Never inspect or expose .env secrets; use only credentials I enter in the app if
 needed. Run cargo fmt --all -- --check, cargo test --workspace, cargo clippy
 --workspace --all-targets -- -D warnings, and cargo check --workspace --all-targets.
 Do not commit. Keep native Passkey and full offline duty editing out of scope.
+```
+
+### Shared Duty Core Direction (2026-12-26)
+
+- The agreed client targets are desktop GPUI (direct Rust), Android/iOS (UniFFI),
+  and the existing React web app (WebAssembly boundary).
+- Node/Express remains authoritative for authentication, authorization, request
+  validation, and persistence. Client core results never bypass server checks.
+- `edp-core` currently contains schedule DTOs and duty queue operation
+  transitions/retry. `edp-sync` selects due operations in per-session order.
+  `edp-mobile-ffi` exposes queue transitions, but no WebAssembly crate or browser
+  bindings exist yet.
+- Existing duty behavior lives across `frontend/src/offline/duty`, backend duty
+  routes, and role-specific pages. Audit these contracts before moving or
+  duplicating rules. Keep boundary adapters thin and preserve current wire
+  payloads.
+- Port pure, deterministic duty domain rules and state transitions to Rust with
+  parity tests. Do not port dashboards first. Full offline duty editing and
+  native Passkey remain out of scope; do not change DB schema or Docker setup.
+- WebAssembly is the selected web bridge. Determine the smallest workspace
+  boundary for browser exports after inspecting existing build/tooling; do not
+  put browser APIs, HTTP, storage, or UI dependencies in `edp-core`.
+
+### Next Agent Prompt
+
+```text
+Continue EDP Rust Core in C:\Users\DDEVT\Desktop\edp. Read AGENTS.md and the
+Rust Core Desktop Handoff plus Shared Duty Core Direction at the end of
+CONTEXT.md. Inspect git status first, stay on feat/rust-core, and preserve every
+existing change.
+
+Goal: evolve Rust into the shared client-side duty domain core for GPUI desktop,
+Android/iOS through UniFFI, and the existing React web app through WebAssembly.
+Node/Express remains authoritative for auth, authorization, validation, and
+persistence; do not make the Rust client core an authorization boundary.
+
+First map the existing duty rules and contracts in edp-core, edp-sync,
+edp-mobile-ffi, frontend/src/offline/duty, role-specific duty pages, and backend
+duty routes. Report a concise implementation plan, then implement the agreed
+core and thin platform bridges. Move only pure deterministic rules/state
+transitions into edp-core, preserve existing API payloads, and add parity tests
+against current behavior. Do not start by porting all four dashboards.
+
+Keep GPUI, browser APIs, HTTP, storage, and platform code out of edp-core. Keep
+full offline duty editing and native Passkey out of scope; do not change DB
+schema or Docker configuration. Do not inspect or expose .env or credentials.
+Do not commit. Run cargo fmt --all -- --check, cargo test --workspace,
+cargo clippy --workspace --all-targets -- -D warnings, and
+cargo check --workspace --all-targets.
 ```
 
