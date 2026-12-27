@@ -1185,6 +1185,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "edp-wasm"
+version = "0.1.0"
+dependencies = [
+ "edp-core",
+ "serde_json",
+ "uuid",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -55,7 +55,7 @@ export default defineConfig(({ mode }) => {
         },
         injectManifest: {
           globPatterns: [
-            "**/*.{html,js,css,png,svg,ico,woff,woff2,ttf,eot,webmanifest}",
+            "**/*.{html,js,css,png,svg,ico,woff,woff2,ttf,eot,webmanifest,wasm}",
           ],
         },
       }),

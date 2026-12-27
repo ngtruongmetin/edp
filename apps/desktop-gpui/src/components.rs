@@ -4,8 +4,11 @@ use gpui_component::scroll::ScrollableElement as _;
 
 use crate::{Assignment, ui};
 
-pub(super) fn brand_header(schedule_active: bool, right: Option<AnyElement>) -> AnyElement {
-    let show_login_action = right.is_none() && !schedule_active;
+pub(super) fn brand_header(
+    landing_action: AnyElement,
+    schedule_action: AnyElement,
+    right: Option<AnyElement>,
+) -> AnyElement {
     div()
         .h(px(ui::tokens::NAV_HEIGHT))
         .w_full()
@@ -13,14 +16,17 @@ pub(super) fn brand_header(schedule_active: bool, right: Option<AnyElement>) -> 
         .items_center()
         .justify_center()
         .border_b_1()
+        .border_t_1()
         .border_color(rgb(ui::tokens::BORDER))
         .bg(rgb(ui::tokens::SURFACE))
         .child(
             div()
-                .w(px(1152.0))
+                .w_full()
+                .max_w(px(1152.0))
+                .px_6()
                 .flex()
                 .items_center()
-                .gap_8()
+                .gap_4()
                 .child(
                     div()
                         .flex()
@@ -46,42 +52,12 @@ pub(super) fn brand_header(schedule_active: bool, right: Option<AnyElement>) -> 
                                 .child("EduDiscipline Platform"),
                         ),
                 )
-                .child(
-                    div()
-                        .rounded_full()
-                        .bg(if schedule_active {
-                            rgb(ui::tokens::PRIMARY)
-                        } else {
-                            rgb(ui::tokens::SURFACE)
-                        })
-                        .px_4()
-                        .py_2()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if schedule_active {
-                            rgb(ui::tokens::SURFACE)
-                        } else {
-                            rgb(ui::tokens::TEXT_MUTED)
-                        })
-                        .child("Lịch trực"),
-                )
+                .child(landing_action)
+                .child(schedule_action)
                 .child(
                     div()
                         .ml_auto()
-                        .when_some(right, |header, action| header.child(action))
-                        .when(show_login_action, |header| {
-                            header.child(
-                                div()
-                                    .rounded_full()
-                                    .bg(rgb(ui::tokens::PRIMARY))
-                                    .px_4()
-                                    .py_2()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ui::tokens::SURFACE))
-                                    .child("Đăng nhập"),
-                            )
-                        }),
+                        .when_some(right, |header, action| header.child(action)),
                 ),
         )
         .into_any_element()
@@ -125,6 +101,32 @@ pub(super) fn input_surface(input: impl IntoElement, focused: bool) -> AnyElemen
     )
 }
 
+pub(super) fn selector_surface(input: impl IntoElement, focused: bool) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(ui::tokens::INPUT_HEIGHT))
+        .flex()
+        .items_center()
+        .rounded(px(ui::tokens::CONTROL_RADIUS))
+        .border_1()
+        .border_color(if focused {
+            rgb(ui::tokens::PRIMARY)
+        } else {
+            rgb(ui::tokens::BORDER)
+        })
+        .bg(rgb(ui::tokens::SURFACE))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .child(input),
+        )
+        .into_any_element()
+}
+
 pub(super) fn modal_input_surface(
     input: impl IntoElement,
     focused: bool,
@@ -143,7 +145,9 @@ fn input_surface_sized(
     div()
         .w_full()
         .h(px(height))
+        .min_w(px(0.0))
         .flex()
+        .flex_1()
         .items_center()
         .rounded(px(radius))
         .border_1()
@@ -154,7 +158,15 @@ fn input_surface_sized(
         })
         .bg(rgb(ui::tokens::SURFACE))
         .px_3()
-        .child(input)
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .child(input),
+        )
         .into_any_element()
 }
 
@@ -340,7 +352,11 @@ pub(super) fn modal_shell(panel: impl IntoElement) -> AnyElement {
         .flex()
         .flex_col()
         .bg(rgb(ui::tokens::PAGE))
-        .child(brand_header(true, None))
+        .child(brand_header(
+            div().into_any_element(),
+            div().into_any_element(),
+            None,
+        ))
         .child(
             div()
                 .relative()

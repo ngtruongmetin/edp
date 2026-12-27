@@ -7,6 +7,10 @@ target/
 dist/
 dist-ssr/
 coverage/
+frontend/.tmp/
+frontend/src/generated/edp-wasm/
+crates/edp-wasm/pkg-web/
+crates/edp-wasm/pkg-node/
 **/dist/
 **/dist-ssr/
 **/.vite/

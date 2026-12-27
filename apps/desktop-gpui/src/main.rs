@@ -5,23 +5,27 @@ use edp_api::MemorySessionStore;
 use edp_api::{ApiClient, ApiError, ClassOption, SessionStore, User};
 use edp_core::{Assignment, ScheduleWeek};
 use gpui::{
-    AnyElement, App, Bounds, Context, Focusable, FontWeight, Render, Subscription, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, Focusable, FontWeight, KeyDownEvent, Render,
+    StatefulInteractiveElement, Subscription, Window, WindowBounds, WindowOptions, div, prelude::*,
+    px, rgb, size,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::input::{Input, InputContentType, InputState};
+use gpui_component::input::{Input, InputContentType, InputEvent, InputState, MoveDown};
+use gpui_component::list::{ListDelegate, ListEvent, ListItem, ListState};
 use gpui_component::searchable_list::SearchableVec;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::spinner::Spinner;
-use gpui_component::{Disableable, Sizable, Size, scroll::ScrollableElement as _};
+use gpui_component::{Disableable, IndexPath, Sizable, Size, scroll::ScrollableElement as _};
 use gpui_platform::application;
 
 mod components;
+mod landing;
 mod ui;
 
 use components::{
     brand_header, dialog_heading, empty_message, eyebrow, field, grade_column, heading,
-    input_surface, modal_input_surface, modal_shell, pin_heading, status_banner, surface_card,
+    input_surface, modal_input_surface, modal_shell, pin_heading, selector_surface, status_banner,
+    surface_card,
 };
 
 #[cfg(windows)]
@@ -95,6 +99,7 @@ impl LoginRole {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Loading,
+    Landing,
     Login,
     ChangePassword,
     ChangePin,
@@ -103,6 +108,9 @@ enum Screen {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonAction {
+    Landing,
+    Schedule,
+    LoginScreen,
     Login,
     RetryConnection,
     ChangePassword,
@@ -118,9 +126,11 @@ struct DesktopApp {
     user: Option<User>,
     classes: Vec<ClassOption>,
     selected_class: Option<i64>,
-    class_select: gpui::Entity<SelectState<SearchableVec<String>>>,
-    class_select_synced: bool,
-    _class_select_subscription: Subscription,
+    class_query: gpui::Entity<InputState>,
+    class_list: gpui::Entity<ListState<ClassListDelegate>>,
+    class_list_synced: bool,
+    _class_list_subscription: Subscription,
+    _class_query_subscription: Subscription,
     weeks: Vec<ScheduleWeek>,
     selected_week_id: Option<i64>,
     week_select: gpui::Entity<SelectState<SearchableVec<String>>>,
@@ -145,25 +155,141 @@ enum BootResult {
     Error(String),
 }
 
+struct ClassListDelegate {
+    input: gpui::Entity<InputState>,
+    classes: Vec<ClassOption>,
+    visible: Vec<usize>,
+    selected: Option<IndexPath>,
+}
+
+impl ClassListDelegate {
+    fn new(input: gpui::Entity<InputState>) -> Self {
+        Self {
+            input,
+            classes: Vec::new(),
+            visible: Vec::new(),
+            selected: None,
+        }
+    }
+
+    fn set_classes(&mut self, classes: Vec<ClassOption>) {
+        self.classes = classes;
+        self.visible = (0..self.classes.len()).collect();
+    }
+
+    fn selected_class(&self, index: IndexPath) -> Option<&ClassOption> {
+        self.visible
+            .get(index.row)
+            .and_then(|position| self.classes.get(*position))
+    }
+}
+
+impl ListDelegate for ClassListDelegate {
+    type Item = ListItem;
+
+    fn perform_search(
+        &mut self,
+        query: &str,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) -> gpui::Task<()> {
+        let query = query.trim().to_lowercase();
+        self.visible = self
+            .classes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, class)| {
+                class.name.to_lowercase().contains(&query).then_some(index)
+            })
+            .collect();
+        gpui::Task::ready(())
+    }
+
+    fn items_count(&self, _: usize, _: &App) -> usize {
+        self.visible.len()
+    }
+
+    fn render_item(
+        &mut self,
+        index: IndexPath,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) -> Option<Self::Item> {
+        let class = self.selected_class(index)?;
+        Some(
+            ListItem::new(index.row)
+                .child(class.name.clone())
+                .accessibility_label(class.name.clone()),
+        )
+    }
+
+    fn set_selected_index(
+        &mut self,
+        index: Option<IndexPath>,
+        _: &mut Window,
+        _: &mut Context<ListState<Self>>,
+    ) {
+        self.selected = index;
+    }
+
+    fn confirm(&mut self, _: bool, window: &mut Window, cx: &mut Context<ListState<Self>>) {
+        let Some(class_name) = self
+            .selected
+            .and_then(|index| self.selected_class(index))
+            .map(|class| class.name.clone())
+        else {
+            return;
+        };
+        self.input
+            .update(cx, |input, cx| input.set_value(class_name, window, cx));
+    }
+}
+
 impl DesktopApp {
     fn new(api: ApiClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let class_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
-                .searchable(true)
-        });
+        let class_query = cx.new(|cx| InputState::new(window, cx).placeholder("Chọn lớp"));
+        let class_list =
+            cx.new(|cx| ListState::new(ClassListDelegate::new(class_query.clone()), window, cx));
         let week_select = cx
             .new(|cx| SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx));
-        let class_select_subscription = cx.subscribe(&class_select, move |this, _, event, cx| {
-            if let SelectEvent::Confirm(Some(class_name)) = event {
-                this.selected_class = this
-                    .classes
-                    .iter()
-                    .find(|class| class.name == *class_name)
-                    .map(|class| class.id);
-                this.status.clear();
-                cx.notify();
-            }
-        });
+        let class_list_subscription = cx.subscribe_in(
+            &class_list,
+            window,
+            move |this, list, event: &ListEvent, _, cx| {
+                if let ListEvent::Confirm(index) = event {
+                    this.selected_class = list
+                        .read(cx)
+                        .delegate()
+                        .selected_class(*index)
+                        .map(|class| class.id);
+                    this.class_list_synced = true;
+                    this.status.clear();
+                    cx.notify();
+                }
+            },
+        );
+        let class_query_subscription = cx.subscribe_in(
+            &class_query,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    let value = input.read(cx).value().to_string();
+                    let normalized = value.to_uppercase();
+                    if value != normalized {
+                        input.update(cx, |input, cx| {
+                            input.set_value(normalized.clone(), window, cx)
+                        });
+                    }
+                    this.selected_class = this
+                        .classes
+                        .iter()
+                        .find(|class| class.name == normalized.trim())
+                        .map(|class| class.id);
+                    this.status.clear();
+                    cx.notify();
+                }
+            },
+        );
         let week_select_subscription = cx.subscribe(&week_select, move |this, _, event, cx| {
             if let SelectEvent::Confirm(Some(label)) = event {
                 this.selected_week_id = this
@@ -182,9 +308,11 @@ impl DesktopApp {
             user: None,
             classes: Vec::new(),
             selected_class: None,
-            class_select,
-            class_select_synced: false,
-            _class_select_subscription: class_select_subscription,
+            class_query,
+            class_list,
+            class_list_synced: false,
+            _class_list_subscription: class_list_subscription,
+            _class_query_subscription: class_query_subscription,
             weeks: Vec::new(),
             selected_week_id: None,
             week_select,
@@ -244,7 +372,7 @@ impl DesktopApp {
                             Ok(profile) => profile.password_changed,
                             Err(error) => {
                                 let _ = this.update(cx, |view, cx| {
-                                    view.screen = Screen::Login;
+                                    view.screen = Screen::Landing;
                                     view.busy = false;
                                     view.status = format!("Không kiểm tra được tài khoản: {error}");
                                     cx.notify();
@@ -271,22 +399,22 @@ impl DesktopApp {
                 match result {
                     BootResult::Anonymous(classes) => {
                         view.classes = classes;
-                        view.class_select_synced = false;
-                        view.screen = Screen::Login;
+                        view.class_list_synced = false;
+                        view.screen = Screen::Landing;
                         view.status = String::new();
                     }
                     BootResult::Authenticated(user, password_changed) => {
                         view.user = Some(user.clone());
                         if password_changed {
-                            view.screen = Screen::Schedule;
-                            view.load_schedule(cx);
+                            view.screen = Screen::Landing;
+                            view.status.clear();
                         } else {
                             view.screen = Screen::ChangePassword;
                             view.status = "Cần đổi mật khẩu trước khi tiếp tục.".into();
                         }
                     }
                     BootResult::Error(message) => {
-                        view.screen = Screen::Login;
+                        view.screen = Screen::Landing;
                         view.status = message;
                     }
                 }
@@ -294,6 +422,28 @@ impl DesktopApp {
             });
         })
         .detach();
+    }
+
+    fn navigate(&mut self, destination: Screen, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(destination, Screen::Landing) {
+            self.screen = Screen::Landing;
+        } else if matches!(destination, Screen::Schedule) {
+            self.screen = Screen::Schedule;
+            if self.weeks.is_empty() && !self.busy {
+                self.load_schedule(cx);
+            }
+        } else if matches!(destination, Screen::Login) {
+            self.screen = Screen::Login;
+            self.status.clear();
+            self.selected_class = None;
+            self.class_query
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.class_list.update(cx, |list, cx| {
+                list.set_selected_index(None, window, cx);
+            });
+            self.class_list_synced = false;
+        }
+        cx.notify();
     }
 
     fn choose_role(&mut self, role: LoginRole, window: &mut Window, cx: &mut Context<Self>) {
@@ -304,8 +454,12 @@ impl DesktopApp {
         self.selected_class = None;
         self.status.clear();
         self.password_visible = false;
-        self.class_select
-            .update(cx, |select, cx| select.set_selected_index(None, window, cx));
+        self.class_query
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.class_list.update(cx, |list, cx| {
+            list.set_selected_index(None, window, cx);
+        });
+        self.class_list_synced = false;
         self.username
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.password.update(cx, |input, cx| {
@@ -457,9 +611,8 @@ impl DesktopApp {
                         view.status = "Ban cán sự cần đổi PIN để tiếp tục.".into();
                     }
                     Ok(_) => {
-                        view.screen = Screen::Schedule;
+                        view.screen = Screen::Landing;
                         view.status.clear();
-                        view.load_schedule(cx);
                     }
                     Err(error) => view.status = error_message(error),
                 }
@@ -502,9 +655,8 @@ impl DesktopApp {
                 view.busy = false;
                 match result {
                     Ok(_) => {
-                        view.screen = Screen::Schedule;
+                        view.screen = Screen::Landing;
                         view.status.clear();
-                        view.load_schedule(cx);
                     }
                     Err(error) => view.status = error_message(error),
                 }
@@ -562,12 +714,12 @@ impl DesktopApp {
                 view.user = None;
                 view.weeks.clear();
                 view.selected_class = None;
-                view.class_select_synced = false;
+                view.class_list_synced = false;
                 view.week_select_synced = false;
                 match classes_result {
                     Ok(classes) => {
                         view.classes = classes;
-                        view.class_select_synced = false;
+                        view.class_list_synced = false;
                     }
                     Err(error) => view.status = format!("Không tải được danh sách lớp: {error}"),
                 }
@@ -576,31 +728,102 @@ impl DesktopApp {
                 } else if view.status.is_empty() || view.status == "Đang đăng xuất..." {
                     view.status.clear();
                 }
-                view.screen = Screen::Login;
+                view.screen = Screen::Landing;
                 cx.notify();
             });
         })
         .detach();
     }
 
+    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let landing_action = nav_button(
+            "Trang chủ",
+            self.screen == Screen::Landing,
+            ButtonAction::Landing,
+            cx,
+        );
+        let schedule_action = nav_button(
+            "Lịch trực",
+            self.screen == Screen::Schedule,
+            ButtonAction::Schedule,
+            cx,
+        );
+        let right = if let Some(user) = &self.user {
+            let identity = user
+                .class_name
+                .clone()
+                .or(user.username.clone())
+                .unwrap_or_else(|| user.role.clone());
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                        .child(identity),
+                )
+                .child(command_button(
+                    "Đăng xuất",
+                    self.busy,
+                    ButtonAction::Logout,
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            nav_button(
+                "Đăng nhập",
+                self.screen == Screen::Login,
+                ButtonAction::LoginScreen,
+                cx,
+            )
+        };
+        brand_header(landing_action, schedule_action, Some(right))
+    }
+
+    fn render_landing(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let (primary_label, primary_action, secondary_action) = if self.user.is_some() {
+            ("Mở lịch trực", ButtonAction::Schedule, None)
+        } else {
+            (
+                "Đăng nhập",
+                ButtonAction::LoginScreen,
+                Some("Xem lịch trực"),
+            )
+        };
+        let primary = command_button(primary_label, false, primary_action, cx);
+        let secondary = secondary_action.map_or_else(
+            || div().into_any_element(),
+            |label| nav_button(label, false, ButtonAction::Schedule, cx),
+        );
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(self.render_header(cx))
+            .child(landing::render(
+                primary,
+                secondary,
+                (!self.status.is_empty()).then_some(self.status.as_str()),
+            ))
+            .into_any_element()
+    }
+
     fn render_login(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if !self.class_select_synced {
-            let options = self
-                .classes
-                .iter()
-                .map(|class| class.name.clone())
-                .collect::<Vec<_>>();
+        if !self.class_list_synced {
             let selected = self
                 .selected_class
                 .and_then(|id| self.classes.iter().find(|class| class.id == id))
-                .map(|class| class.name.clone());
-            self.class_select.update(cx, |select, cx| {
-                select.set_items(SearchableVec::new(options), window, cx);
-                if let Some(selected) = selected {
-                    select.set_selected_value(&selected, window, cx);
-                }
+                .map(|class| class.name.clone())
+                .unwrap_or_default();
+            self.class_list.update(cx, |list, _| {
+                list.delegate_mut().set_classes(self.classes.clone());
             });
-            self.class_select_synced = true;
+            self.class_query
+                .update(cx, |input, cx| input.set_value(selected, window, cx));
+            self.class_list_synced = true;
         }
 
         let roles = LoginRole::ALL
@@ -618,7 +841,17 @@ impl DesktopApp {
             .flex()
             .flex_col()
             .bg(rgb(ui::tokens::PAGE))
-            .child(brand_header(false, None))
+            .capture_key_down(cx.listener(|_, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "tab" {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .child(self.render_header(cx))
             .child(
                 div()
                     .flex_1()
@@ -669,17 +902,23 @@ impl DesktopApp {
                             .when(!self.role.is_admin(), |panel| {
                                 panel.child(field(
                                     "Lớp",
-                                    input_surface(
-                                        Select::new(&self.class_select)
-                                            .with_size(Size::Large)
+                                    selector_surface(
+                                        div()
+                                            .id("class-selector-input")
                                             .w_full()
-                                            .search_placeholder("Tìm lớp")
-                                            .placeholder("Tìm hoặc chọn lớp")
-                                            .menu_max_h(px(240.0))
-                                            .highlight_matches(true)
-                                            .appearance(false)
-                                            .accessibility_label("Lớp"),
-                                        self.class_select
+                                            .h_full()
+                                            .on_click(cx.listener(|_, _, window, cx| {
+                                                window.dispatch_action(Box::new(MoveDown), cx);
+                                            }))
+                                            .child(
+                                                Input::new(&self.class_query)
+                                                    .with_size(Size::Large)
+                                                    .w_full()
+                                                    .list(&self.class_list)
+                                                    .appearance(false)
+                                                    .aria_label("Lớp"),
+                                            ),
+                                        self.class_query
                                             .read(cx)
                                             .focus_handle(cx)
                                             .is_focused(window),
@@ -888,16 +1127,6 @@ impl DesktopApp {
             });
             self.week_select_synced = true;
         }
-        let identity = self
-            .user
-            .as_ref()
-            .map(|user| {
-                user.class_name
-                    .clone()
-                    .or(user.username.clone())
-                    .unwrap_or_else(|| user.role.clone())
-            })
-            .unwrap_or_else(|| "EDP".into());
         let grade_10 = selected_week
             .map(|week| assignments_for_grade(week, 10))
             .unwrap_or_default();
@@ -907,31 +1136,12 @@ impl DesktopApp {
         let grade_12 = selected_week
             .map(|week| assignments_for_grade(week, 12))
             .unwrap_or_default();
-        let user_nav = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(ui::tokens::TEXT_SECONDARY))
-                    .child(identity),
-            )
-            .child(command_button(
-                "Đăng xuất",
-                self.busy,
-                ButtonAction::Logout,
-                cx,
-            ))
-            .into_any_element();
-
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(ui::tokens::PAGE))
-            .child(brand_header(true, Some(user_nav)))
+            .child(self.render_header(cx))
             .child(
                 div()
                     .flex_1()
@@ -991,17 +1201,21 @@ impl DesktopApp {
                                                         cx,
                                                     )),
                                             )
+                                            .when(!self.status.is_empty() && !self.busy, |panel| {
+                                                panel.child(status_banner(&self.status, false))
+                                            })
                                             .when(self.weeks.is_empty(), |panel| {
                                                 panel.child(empty_message(
                                                     "Chưa có dữ liệu lịch trực.",
                                                 ))
                                             })
                                             .when(!self.weeks.is_empty(), |panel| {
-                                                panel.child(input_surface(
+                                                panel.child(selector_surface(
                                                     Select::new(&self.week_select)
                                                         .with_size(Size::Large)
                                                         .w_full()
                                                         .placeholder("Chọn tuần")
+                                                        .menu_width(px(260.0))
                                                         .appearance(false)
                                                         .accessibility_label("Tuần trực"),
                                                     self.week_select
@@ -1107,7 +1321,7 @@ impl Render for DesktopApp {
                 .flex()
                 .flex_col()
                 .bg(rgb(ui::tokens::PAGE))
-                .child(brand_header(false, None))
+                .child(self.render_header(cx))
                 .child(
                     div()
                         .flex_1()
@@ -1125,6 +1339,7 @@ impl Render for DesktopApp {
                         .child(self.status.clone()),
                 )
                 .into_any_element(),
+            Screen::Landing => self.render_landing(cx),
             Screen::Login => self.render_login(window, cx),
             Screen::ChangePassword => self.render_password_change(window, cx),
             Screen::ChangePin => self.render_pin_change(window, cx),
@@ -1165,6 +1380,52 @@ fn role_button(role: LoginRole, selected: bool, cx: &mut Context<DesktopApp>) ->
         .into_any_element()
 }
 
+fn nav_button(
+    label: &'static str,
+    active: bool,
+    action: ButtonAction,
+    cx: &mut Context<DesktopApp>,
+) -> AnyElement {
+    let entity = cx.entity();
+    Button::new(format!("navigation-{label}"))
+        .label(label)
+        .h(px(36.0))
+        .px_4()
+        .rounded_full()
+        .when(active, |button| {
+            button
+                .primary()
+                .bg(rgb(ui::tokens::PRIMARY))
+                .text_color(rgb(ui::tokens::SURFACE))
+        })
+        .when(!active, |button| {
+            button.ghost().text_color(rgb(ui::tokens::TEXT_SECONDARY))
+        })
+        .on_click(move |_, window, app| {
+            entity.update(app, |this, cx| handle_button(this, action, window, cx));
+        })
+        .into_any_element()
+}
+
+fn handle_button(
+    this: &mut DesktopApp,
+    action: ButtonAction,
+    window: &mut Window,
+    cx: &mut Context<DesktopApp>,
+) {
+    match action {
+        ButtonAction::Landing => this.navigate(Screen::Landing, window, cx),
+        ButtonAction::Schedule => this.navigate(Screen::Schedule, window, cx),
+        ButtonAction::LoginScreen => this.navigate(Screen::Login, window, cx),
+        ButtonAction::Login => this.login(window, cx),
+        ButtonAction::RetryConnection => this.retry_connection(cx),
+        ButtonAction::ChangePassword => this.change_password(cx),
+        ButtonAction::ChangePin => this.change_pin(cx),
+        ButtonAction::ReloadSchedule => this.load_schedule(cx),
+        ButtonAction::Logout => this.logout(cx),
+    }
+}
+
 fn password_visibility_button(visible: bool, cx: &mut Context<DesktopApp>) -> AnyElement {
     let entity = cx.entity();
     Button::new("password-visibility")
@@ -1179,11 +1440,20 @@ fn password_visibility_button(visible: bool, cx: &mut Context<DesktopApp>) -> An
 }
 
 fn assignments_for_grade(week: &ScheduleWeek, grade: u8) -> Vec<Assignment> {
-    week.assignments
+    let mut assignments: Vec<_> = week
+        .assignments
         .iter()
         .filter(|assignment| grade_for_class(&assignment.red_class) == Some(grade))
         .cloned()
-        .collect()
+        .collect();
+    assignments.sort_by_key(|assignment| class_number(&assignment.red_class));
+    assignments
+}
+
+fn class_number(name: &str) -> u16 {
+    name.split_once('A')
+        .and_then(|(_, number)| number.parse().ok())
+        .unwrap_or(0)
 }
 
 fn grade_for_class(name: &str) -> Option<u8> {
@@ -1258,18 +1528,12 @@ fn command_button(
                 .border_color(rgb(ui::tokens::BORDER))
                 .bg(rgb(ui::tokens::SURFACE))
                 .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                .rounded_full()
         })
         .disabled(disabled)
         .loading(disabled)
         .on_click(move |_, window, app| {
-            entity.update(app, |this, cx| match action {
-                ButtonAction::Login => this.login(window, cx),
-                ButtonAction::RetryConnection => this.retry_connection(cx),
-                ButtonAction::ChangePassword => this.change_password(cx),
-                ButtonAction::ChangePin => this.change_pin(cx),
-                ButtonAction::ReloadSchedule => this.load_schedule(cx),
-                ButtonAction::Logout => this.logout(cx),
-            });
+            entity.update(app, |this, cx| handle_button(this, action, window, cx));
         })
         .into_any_element()
 }
@@ -1318,4 +1582,39 @@ fn main() {
             .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assignments_follow_web_class_number_order_within_a_grade() {
+        let week = ScheduleWeek {
+            id: 1,
+            week_number: 1,
+            start_date: String::new(),
+            end_date: String::new(),
+            assignments: vec![
+                Assignment {
+                    red_class: "10A10".into(),
+                    duty_class: "11A1".into(),
+                },
+                Assignment {
+                    red_class: "11A2".into(),
+                    duty_class: "12A1".into(),
+                },
+                Assignment {
+                    red_class: "10A2".into(),
+                    duty_class: "11A3".into(),
+                },
+            ],
+        };
+
+        let classes: Vec<_> = assignments_for_grade(&week, 10)
+            .into_iter()
+            .map(|assignment| assignment.red_class)
+            .collect();
+        assert_eq!(classes, ["10A2", "10A10"]);
+    }
 }

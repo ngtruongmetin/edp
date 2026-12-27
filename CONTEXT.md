@@ -390,52 +390,151 @@ needed. Run cargo fmt --all -- --check, cargo test --workspace, cargo clippy
 Do not commit. Keep native Passkey and full offline duty editing out of scope.
 ```
 
-### Shared Duty Core Direction (2026-12-26)
+### Shared Duty Core: Architecture And Domain Specification (2026-12-26)
 
-- The agreed client targets are desktop GPUI (direct Rust), Android/iOS (UniFFI),
-  and the existing React web app (WebAssembly boundary).
-- Node/Express remains authoritative for authentication, authorization, request
-  validation, and persistence. Client core results never bypass server checks.
-- `edp-core` currently contains schedule DTOs and duty queue operation
-  transitions/retry. `edp-sync` selects due operations in per-session order.
-  `edp-mobile-ffi` exposes queue transitions, but no WebAssembly crate or browser
-  bindings exist yet.
-- Existing duty behavior lives across `frontend/src/offline/duty`, backend duty
-  routes, and role-specific pages. Audit these contracts before moving or
-  duplicating rules. Keep boundary adapters thin and preserve current wire
-  payloads.
-- Port pure, deterministic duty domain rules and state transitions to Rust with
-  parity tests. Do not port dashboards first. Full offline duty editing and
-  native Passkey remain out of scope; do not change DB schema or Docker setup.
-- WebAssembly is the selected web bridge. Determine the smallest workspace
-  boundary for browser exports after inspecting existing build/tooling; do not
-  put browser APIs, HTTP, storage, or UI dependencies in `edp-core`.
+#### Architecture Direction
 
-### Next Agent Prompt
+- Long-term target: Rust domain core, Rust backend (Axum + SQLx + PostgreSQL),
+  GPUI desktop, Android/iOS through UniFFI, and React + TypeScript + WASM web.
+- Node/Express remains operational and authoritative until a gradual backend
+  migration is implemented and verified. Do not add NAPI-RS for the temporary
+  Node backend and Rust client core.
+- Client calculations support display and interaction only. They are not an
+  authorization boundary and do not replace server validation or persistence.
+- Keep GPUI, browser APIs, HTTP, IndexedDB, SQL, and platform dependencies out of
+  `edp-core`. Full offline editing and native Passkey remain out of scope.
 
-```text
-Continue EDP Rust Core in C:\Users\DDEVT\Desktop\edp. Read AGENTS.md and the
-Rust Core Desktop Handoff plus Shared Duty Core Direction at the end of
-CONTEXT.md. Inspect git status first, stay on feat/rust-core, and preserve every
-existing change.
+#### Current Workspace And Web Integration
 
-Goal: evolve Rust into the shared client-side duty domain core for GPUI desktop,
-Android/iOS through UniFFI, and the existing React web app through WebAssembly.
-Node/Express remains authoritative for auth, authorization, validation, and
-persistence; do not make the Rust client core an authorization boundary.
+- `edp-core` owns schedule DTOs, duty queue transitions/retry, and typed duty
+  scoring inputs/calculations.
+- `edp-sync` selects due queue operations in per-session order.
+- `edp-mobile-ffi` exposes queue transitions and duty scoring via UniFFI JSON
+  adapters. Android/iOS app projects and generated bindings are still separate
+  future work.
+- `edp-wasm` exposes the same scoring rules through wasm-bindgen. `wasm-pack`
+  builds browser ES module bindings for Vite and Node bindings for Vitest.
+- React initializes WASM before mounting. Scoring helpers call the WASM adapter;
+  `violationQuantityLabel` remains presentation code in TypeScript. If WASM
+  cannot initialize, the startup error view offers a page reload retry; there is
+  no TypeScript production scoring fallback.
+- Generated WASM packages are ignored build artifacts. Rebuild them through the
+  frontend npm scripts; do not hand edit generated files.
 
-First map the existing duty rules and contracts in edp-core, edp-sync,
-edp-mobile-ffi, frontend/src/offline/duty, role-specific duty pages, and backend
-duty routes. Report a concise implementation plan, then implement the agreed
-core and thin platform bridges. Move only pure deterministic rules/state
-transitions into edp-core, preserve existing API payloads, and add parity tests
-against current behavior. Do not start by porting all four dashboards.
+#### Audit Sources And Business Rules
 
-Keep GPUI, browser APIs, HTTP, storage, and platform code out of edp-core. Keep
-full offline duty editing and native Passkey out of scope; do not change DB
-schema or Docker configuration. Do not inspect or expose .env or credentials.
-Do not commit. Run cargo fmt --all -- --check, cargo test --workspace,
-cargo clippy --workspace --all-targets -- -D warnings, and
-cargo check --workspace --all-targets.
-```
+- Client contracts: `frontend/src/offline/duty/types.ts`, repository, storage,
+  sync engine, and co_do duty pages. The browser owns local draft/cache/queue
+  orchestration and sends existing operation payloads to the backend.
+- Server contracts: `backend/modules/duty/routes.js` and `offlineRoutes.js`.
+  These routes enforce login/role/ownership, UUID and operation idempotency,
+  rule availability, quantity/note checks, week edit rules, signature checks,
+  reconciliation, score calculation, and database writes.
+- Server scoring source: `backend/utils/absenceEvidenceScoring.js`. Effective
+  quantity is `max(quantity - sum(approved exemption quantities), 0)`. Violation
+  points use `COALESCE(score_delta_snapshot, current rule score_delta, 0)` times
+  effective quantity. A signed session's violation points are combined with its
+  daily bonus. Weekly/class ranking also includes configured base and weekly
+  bonus values; those aggregate results remain server-owned.
+- Duty queue states are `pending`, `syncing`, `completed`, `failed`, and
+  `cancelled`. Retryable failures return to pending with capped exponential
+  delay; terminal queue states cannot be restarted. `edp-sync` prevents a later
+  operation for a session from passing an earlier delayed operation.
+- Persisted duty session states are `draft` and `signed`. Backend signature
+  snapshots and edit reconciliation can invalidate a signature. Client code may
+  display those states but does not authorize or persist them as truth.
+
+#### Scoring Input And Compatibility
+
+- The pure scoring input contains `quantity`, `exempted_quantity`, optional
+  `effective_quantity`, and resolved `score_delta`; current JSON accepts numeric
+  values and numeric strings using legacy JavaScript `Number` semantics. Missing
+  score values default to zero.
+- If a finite `effective_quantity` is supplied by the server, use it after
+  clamping at zero. Otherwise derive `max(quantity - exempted_quantity, 0)`.
+  Exempted quantity displays as `max(exempted_quantity, 0)`. Per-violation score
+  is `score_delta * effective_quantity`; session display total is the sum of
+  violation scores plus supplied bonus points.
+- Server API routes and existing request/response payloads are unchanged. The
+  web adapter consumes current response field names and does not submit scoring
+  results as trusted values.
+- Earlier TypeScript helpers used JavaScript `Number` coercion and preferred a
+  supplied finite effective quantity. Rust/WASM parity tests retain those
+  observable numeric/string cases as an independent test-only TypeScript
+  oracle. Arrays and objects are outside the declared score input type. Backend
+  scoring remains authoritative and additionally resolves approved exemptions
+  and score snapshots from persisted data.
+
+#### Validation And Error Boundary
+
+- Pure numeric normalization, zero clamping, score aggregation, and queue
+  transitions may be shared and deterministic.
+- Authentication, role/class ownership, active rule checks, signature
+  validation, week state, limited-edit categories, idempotency, and write
+  acceptance are server decisions. Any client-side validation is user feedback
+  only and must not be treated as authorization.
+- WASM and scoring UniFFI adapters return binding errors through their result
+  types for invalid JSON. Existing queue UniFFI exports keep their JSON error
+  object contract. Core domain errors remain explicit Rust types where a
+  transition can fail.
+
+#### Verification State And Next Work
+
+- Rust workspace tests, formatting, Clippy, and check commands passed after the
+  current duty/WASM slice: `cargo fmt --all -- --check`, `cargo test --workspace`,
+  `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo check --workspace --all-targets`, and the wasm32 target check. Frontend
+  `npm test`, `npm run build`, and `npm run lint` pass; lint still reports legacy
+  warnings. The browser package has reproducible `build:wasm` and
+  `build:wasm:test` commands plus TypeScript/WASM parity tests.
+- Continue auditing edge cases and all eligible role-page calculations before
+  claiming full duty parity. Do not duplicate backend aggregate rankings,
+  authorization, week-state decisions, IndexedDB, or network synchronization.
+- Future backend work is a separate incremental migration plan. Preserve API
+  and session compatibility until each backend module is migrated and verified.
+
+### Post-WASM Stabilization Audit
+
+The stabilization findings, parity matrix, runtime fixes, `edp-application`
+proposal, and Node-to-Rust backend inventory are documented in
+`docs/rust-duty-stabilization-audit.md`. Preserve the existing API/schema/session
+contracts and unrelated work described by the desktop handoff above.
+
+- Duty scoring now preserves legacy JavaScript `Number` behavior for supported
+  numeric/string inputs, including null/missing and non-finite JS numbers across
+  the JSON boundary. The TypeScript oracle uses independent test types and
+  backend-shaped response fixtures.
+- WASM output is included in Workbox precache. Startup failure offers a reload
+  retry action. Frontend Docker now builds from repository context with a Rust
+  WASM stage and a Node 22 bundle stage; root `.dockerignore` excludes env files.
+- Vite is at 7.3.8 and `cross-spawn` at 7.1.2 to clear the two critical npm
+  advisories. Other dependency advisories and existing lint/build warnings are
+  listed in the audit report for a separate dependency maintenance pass.
+
+### Current Session Handoff (2026-12-27)
+
+- Branch remains `feat/rust-core`. Preserve the existing uncommitted GPUI/API
+  files and all current Rust/WASM/frontend changes; do not commit or reset.
+- The latest stabilization passed `cargo fmt --all -- --check`,
+  `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `cargo check --workspace --all-targets`, `cargo check -p edp-wasm --target
+  wasm32-unknown-unknown`, `npm test` (31 tests), `npm run build`, and
+  `npm run lint` (155 warnings, 0 errors). The frontend Docker image also built
+  successfully from the repository root.
+- PWA precache includes the emitted hashed WASM file. Development and Nginx
+  production asset requests returned HTTP 200 and `application/wasm`.
+- Audit report: `docs/rust-duty-stabilization-audit.md`. Remaining checks are an
+  interactive browser click test for the startup retry and a sandboxed
+  authenticated API payload capture; do not use or inspect `.env` credentials.
+- Dependency audit after targeted updates reports 34 advisories (3 low,
+  16 moderate, 15 high, 0 critical). Broad dependency upgrades remain separate.
+- Docker main stack: `edp-frontend` maps host port 5173, `edp-backend` maps
+  3000, and healthy `edp-postgres` maps 5432. The Vite proxy therefore reaches
+  the Docker backend at `http://127.0.0.1:3000` and uses the Docker database.
+- Keep Docker main on 5173. Start Vite dev separately with
+  `cd frontend; npx vite --host 127.0.0.1 --port 5176`; current URL is
+  `http://127.0.0.1:5176/`. The existing generated WASM package is used by this
+  server; `npm run build:wasm` refreshes it when Rust sources change.
+- Current dev page, backend root, and development WASM asset returned HTTP 200;
+  WASM is served as `application/wasm`.
 

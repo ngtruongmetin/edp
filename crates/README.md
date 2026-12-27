@@ -24,3 +24,20 @@ On Windows, the desktop shell stores the session cookie with the Windows Credent
 ## Mobile bindings
 
 `edp-mobile-ffi` is a UniFFI component, but Android and iOS app projects are not scaffolded yet. Generate bindings from a built library with UniFFI 0.33's `uniffi-bindgen` CLI; store generated files under the relevant platform app rather than in `edp-core`.
+
+## Web duty core
+
+`edp-wasm` exposes deterministic duty scoring through wasm-bindgen. The frontend owns the generated bindings and builds them as part of its npm lifecycle scripts:
+
+```powershell
+rustup target add wasm32-unknown-unknown
+cd frontend
+npm install
+npm run dev
+npm test
+npm run build
+```
+
+`npm run build:wasm` generates the browser ES module package for Vite. `npm run build:wasm:test` generates a Node package from the same Rust crate for Vitest parity checks. Both outputs are ignored build artifacts. `npm run build` builds WASM and then the frontend; `npm run build:frontend` consumes an already generated browser package. React initializes the browser WASM module before mounting the application.
+
+The Docker frontend image uses the repository root as its context. A Rust build stage generates the browser package, and the Node stage bundles the frontend before Nginx serves the static output. `docker compose build frontend` validates this path without changing the backend image or database.

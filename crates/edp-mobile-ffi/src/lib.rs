@@ -20,6 +20,28 @@ pub fn retry_delay_ms(retry_count: u32) -> u64 {
 }
 
 #[uniffi::export]
+pub fn effective_violation_quantity_json(input_json: String) -> Result<f64, String> {
+    scoring_input(&input_json).map(|input| edp_core::effective_violation_quantity(&input))
+}
+
+#[uniffi::export]
+pub fn effective_violation_score_json(input_json: String) -> Result<f64, String> {
+    scoring_input(&input_json).map(|input| edp_core::effective_violation_score(&input))
+}
+
+#[uniffi::export]
+pub fn exempted_violation_quantity_json(input_json: String) -> Result<f64, String> {
+    scoring_input(&input_json).map(|input| edp_core::exempted_violation_quantity(&input))
+}
+
+#[uniffi::export]
+pub fn duty_total_score_json(violations_json: String, bonus_points: f64) -> Result<f64, String> {
+    serde_json::from_str::<Vec<edp_core::DutyViolationScoringInput>>(&violations_json)
+        .map(|violations| edp_core::duty_total_score(&violations, bonus_points))
+        .map_err(|error| error.to_string())
+}
+
+#[uniffi::export]
 pub fn mark_operation_syncing(operation_json: String) -> String {
     update_operation(operation_json, |operation| operation.mark_syncing())
 }
@@ -59,6 +81,10 @@ fn update_operation(
     }
 }
 
+fn scoring_input(input_json: &str) -> Result<edp_core::DutyViolationScoringInput, String> {
+    serde_json::from_str(input_json).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -72,6 +98,21 @@ mod tests {
     #[test]
     fn retry_schedule_is_exposed_without_conversion_loss() {
         assert_eq!(retry_delay_ms(2), 2_000);
+    }
+
+    #[test]
+    fn mobile_scoring_bridge_uses_core_rules() {
+        let input = r#"{"quantity":5,"exempted_quantity":2,"score_delta":-3}"#;
+        assert_eq!(
+            effective_violation_quantity_json(input.into()).unwrap(),
+            3.0
+        );
+        assert_eq!(effective_violation_score_json(input.into()).unwrap(), -9.0);
+        assert_eq!(exempted_violation_quantity_json(input.into()).unwrap(), 2.0);
+        assert_eq!(
+            duty_total_score_json(format!("[{input}]"), 4.0).unwrap(),
+            -5.0
+        );
     }
 
     #[test]

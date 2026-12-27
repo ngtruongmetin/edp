@@ -1,6 +1,193 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum DutyNumericValue {
+    #[default]
+    Missing,
+    Null,
+    Number(f64),
+    Text(String),
+    Boolean(bool),
+}
+
+impl<'de> Deserialize<'de> for DutyNumericValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Null => Ok(Self::Null),
+            serde_json::Value::Number(value) => value
+                .as_f64()
+                .map(Self::Number)
+                .ok_or_else(|| serde::de::Error::custom("numeric value is out of range")),
+            serde_json::Value::String(value) => Ok(Self::Text(value)),
+            serde_json::Value::Bool(value) => Ok(Self::Boolean(value)),
+            serde_json::Value::Array(_) | serde_json::Value::Object(_) => Err(
+                serde::de::Error::custom("expected a number, string, boolean, or null"),
+            ),
+        }
+    }
+}
+
+impl DutyNumericValue {
+    fn as_number(&self) -> f64 {
+        match self {
+            Self::Missing => f64::NAN,
+            Self::Null => 0.0,
+            Self::Number(value) => *value,
+            Self::Text(value) if value.trim().is_empty() => 0.0,
+            Self::Text(value) => javascript_number(value),
+            Self::Boolean(value) => f64::from(u8::from(*value)),
+        }
+    }
+
+    fn is_truthy(&self) -> bool {
+        match self {
+            Self::Missing | Self::Null => false,
+            Self::Number(value) => *value != 0.0,
+            Self::Text(value) => !value.is_empty(),
+            Self::Boolean(value) => *value,
+        }
+    }
+}
+
+fn javascript_number(value: &str) -> f64 {
+    let value =
+        value.trim_matches(|character: char| character.is_whitespace() || character == '\u{FEFF}');
+    if value.is_empty() {
+        return 0.0;
+    }
+
+    for (prefix, radix) in [("0x", 16_u32), ("0b", 2), ("0o", 8)] {
+        if value.starts_with(prefix) || value.starts_with(&prefix.to_uppercase()) {
+            let digits = &value[2..];
+            if digits.is_empty() {
+                return f64::NAN;
+            }
+            if let Ok(number) = u128::from_str_radix(digits, radix) {
+                return number as f64;
+            }
+            let mut number = 0.0;
+            for character in digits.chars() {
+                let Some(digit) = character.to_digit(radix) else {
+                    return f64::NAN;
+                };
+                number = number * f64::from(radix) + f64::from(digit);
+            }
+            return number;
+        }
+    }
+
+    if matches!(value, "Infinity" | "+Infinity") {
+        return f64::INFINITY;
+    }
+    if value == "-Infinity" {
+        return f64::NEG_INFINITY;
+    }
+    if !is_javascript_decimal(value) {
+        return f64::NAN;
+    }
+    value.parse().unwrap_or(f64::NAN)
+}
+
+fn is_javascript_decimal(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = if matches!(bytes.first(), Some(b'+' | b'-')) {
+        1
+    } else {
+        0
+    };
+    let mut digits = 0;
+
+    while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+        digits += 1;
+        index += 1;
+    }
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            digits += 1;
+            index += 1;
+        }
+    }
+    if digits == 0 {
+        return false;
+    }
+
+    if matches!(bytes.get(index), Some(b'e' | b'E')) {
+        index += 1;
+        if matches!(bytes.get(index), Some(b'+' | b'-')) {
+            index += 1;
+        }
+        let exponent_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        if index == exponent_start {
+            return false;
+        }
+    }
+
+    index == bytes.len()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct DutyViolationScoringInput {
+    #[serde(default)]
+    pub quantity: DutyNumericValue,
+    #[serde(default)]
+    pub exempted_quantity: DutyNumericValue,
+    #[serde(default)]
+    pub effective_quantity: DutyNumericValue,
+    #[serde(default)]
+    pub score_delta: DutyNumericValue,
+}
+
+pub fn effective_violation_quantity(input: &DutyViolationScoringInput) -> f64 {
+    let effective = input.effective_quantity.as_number();
+    if effective.is_finite() {
+        return clamp_at_zero(effective);
+    }
+
+    let quantity = number_or_zero(&input.quantity);
+    let exempted = number_or_zero(&input.exempted_quantity);
+    clamp_at_zero(quantity - exempted)
+}
+
+pub fn exempted_violation_quantity(input: &DutyViolationScoringInput) -> f64 {
+    clamp_at_zero(number_or_zero(&input.exempted_quantity))
+}
+
+pub fn effective_violation_score(input: &DutyViolationScoringInput) -> f64 {
+    number_or_zero(&input.score_delta) * effective_violation_quantity(input)
+}
+
+pub fn duty_total_score(violations: &[DutyViolationScoringInput], bonus_points: f64) -> f64 {
+    violations
+        .iter()
+        .map(effective_violation_score)
+        .sum::<f64>()
+        + bonus_points
+}
+
+fn number_or_zero(value: &DutyNumericValue) -> f64 {
+    if value.is_truthy() {
+        value.as_number()
+    } else {
+        0.0
+    }
+}
+
+fn clamp_at_zero(value: f64) -> f64 {
+    if value.is_nan() {
+        value
+    } else {
+        value.max(0.0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,6 +315,121 @@ mod tests {
             last_error: None,
             completed_at: None,
         }
+    }
+
+    fn scoring_input(value: serde_json::Value) -> DutyViolationScoringInput {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn effective_violation_scoring_matches_web_contract() {
+        let input = scoring_input(serde_json::json!({
+            "quantity": "5",
+            "exempted_quantity": 2,
+            "score_delta": "-3"
+        }));
+        assert_eq!(effective_violation_quantity(&input), 3.0);
+        assert_eq!(effective_violation_score(&input), -9.0);
+
+        let server_calculated = scoring_input(serde_json::json!({
+            "quantity": 5,
+            "exempted_quantity": 2,
+            "effective_quantity": 1,
+            "score_delta": -3
+        }));
+        assert_eq!(effective_violation_score(&server_calculated), -3.0);
+    }
+
+    #[test]
+    fn effective_violation_scoring_preserves_zero_clamping_and_defaults() {
+        let negative = scoring_input(serde_json::json!({
+            "quantity": 1,
+            "exempted_quantity": 3,
+            "score_delta": 4
+        }));
+        assert_eq!(effective_violation_quantity(&negative), 0.0);
+        assert_eq!(effective_violation_score(&negative), 0.0);
+
+        let empty = scoring_input(serde_json::json!({}));
+        assert_eq!(effective_violation_quantity(&empty), 0.0);
+        assert_eq!(effective_violation_score(&empty), 0.0);
+    }
+
+    #[test]
+    fn total_score_adds_bonus_to_effective_violation_scores() {
+        let violations = vec![
+            scoring_input(serde_json::json!({ "quantity": 2, "score_delta": -3 })),
+            scoring_input(serde_json::json!({ "quantity": 1, "score_delta": -5 })),
+        ];
+        assert_eq!(duty_total_score(&violations, 4.0), -7.0);
+    }
+
+    #[test]
+    fn exempted_quantity_is_clamped_and_numeric_strings_are_accepted() {
+        let input = scoring_input(serde_json::json!({
+            "quantity": "4",
+            "exempted_quantity": "2",
+            "score_delta": "-2"
+        }));
+        assert_eq!(exempted_violation_quantity(&input), 2.0);
+        assert_eq!(effective_violation_score(&input), -4.0);
+
+        let negative_exemption = scoring_input(serde_json::json!({
+            "quantity": 4,
+            "exempted_quantity": -3
+        }));
+        assert_eq!(exempted_violation_quantity(&negative_exemption), 0.0);
+        assert_eq!(effective_violation_quantity(&negative_exemption), 7.0);
+    }
+
+    #[test]
+    fn explicit_null_effective_quantity_matches_javascript_number_conversion() {
+        let input = scoring_input(serde_json::json!({
+            "quantity": 4,
+            "exempted_quantity": 2,
+            "effective_quantity": null,
+            "score_delta": -3
+        }));
+        assert_eq!(effective_violation_quantity(&input), 0.0);
+        assert_eq!(effective_violation_score(&input), 0.0);
+    }
+
+    #[test]
+    fn numeric_strings_match_javascript_number_radix_and_invalid_forms() {
+        for (score_delta, expected) in [
+            ("0x10", 16.0),
+            ("0B101", 5.0),
+            ("0o17", 15.0),
+            ("0xFFFFFFFFFFFFFFFF", 18_446_744_073_709_551_616.0),
+            ("1.25e2", 125.0),
+            ("1e309", f64::INFINITY),
+        ] {
+            let input = scoring_input(serde_json::json!({
+                "quantity": 1,
+                "score_delta": score_delta
+            }));
+            assert_eq!(effective_violation_score(&input), expected);
+        }
+
+        for score_delta in ["inf", "0x", "0b2", "1e+"] {
+            let input = scoring_input(serde_json::json!({
+                "quantity": 1,
+                "score_delta": score_delta
+            }));
+            assert!(effective_violation_score(&input).is_nan());
+        }
+
+        let invalid_signed_radix = scoring_input(serde_json::json!({
+            "quantity": 1,
+            "score_delta": "-0x10"
+        }));
+        assert!(effective_violation_score(&invalid_signed_radix).is_nan());
+
+        let infinity = scoring_input(serde_json::json!({
+            "quantity": 1,
+            "score_delta": "Infinity"
+        }));
+        assert_eq!(effective_violation_score(&infinity), f64::INFINITY);
     }
 
     #[test]

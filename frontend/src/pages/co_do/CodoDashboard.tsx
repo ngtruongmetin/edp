@@ -12,6 +12,8 @@ import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from ".
 import { usePageTitle } from "../../utils/usePageTitle"
 import { useDutyOffline } from "../../offline/duty/DutyOfflineContext"
 import type { OfflineDutySession } from "../../offline/duty/types"
+import { dutyTotalScore } from "../../dutyCore"
+import { effectiveViolationScore } from "../../utils/dutyViolations"
 
 type Assignment = {
   red_class: string
@@ -193,8 +195,8 @@ export default function CoDoDashboard() {
         red_class: item.redClass,
         duty_class: item.dutyClass,
         status: item.status,
-        total_score: item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0) + item.bonusPoints,
-        violation_score: item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0),
+        total_score: dutyTotalScore(item.violations, item.bonusPoints),
+        violation_score: dutyTotalScore(item.violations, 0),
         bonus_points: item.bonusPoints,
       }))
     setMyWeekSessions(sessions)
@@ -494,7 +496,7 @@ export default function CoDoDashboard() {
                 <div className="mt-3 max-h-[70vh] overflow-y-auto space-y-4 pb-2">
                   {(() => {
                     const vio = (detail.violations || []).reduce(
-                      (sum: number, v: any) => sum + Number(v.score_delta || 0) * Number(v.quantity || 0),
+                      (sum: number, v: any) => sum + effectiveViolationScore(v),
                       0,
                     )
                     const bonus = Number(detail.session?.bonus_points || 0)
