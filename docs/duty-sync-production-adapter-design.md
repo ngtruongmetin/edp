@@ -18,6 +18,13 @@ coordinator owner.
 
 ## Consistency Audit Follow-up
 
+The backend lease/fencing, idempotency integrity, queue policy, evidence
+reconciliation, and backward-compatible rollout proposal is consolidated in
+[`backend-sync-ownership-protocol.md`](backend-sync-ownership-protocol.md).
+It is design-only: no endpoint, schema, worker, or adapter changed. Leases are
+keyed by resolved `duty_sessions.id`; ownership must be checked atomically
+with mutation and ledger commit to fence stale requests.
+
 The deeper ownership audit in `docs/offline-queue-consistency-architecture.md`
 refines the earlier queue/idempotency notes: Node has a global primary key for
 operation IDs and transactionally stores completed responses for ledger-backed
@@ -34,6 +41,13 @@ Rust can drain a queue migrated from the browser. TypeScript's `running` guard
 is per engine instance, not cross-tab; local IndexedDB updates are not an
 atomic worker claim. The Rust ports likewise have no compare-and-set claim.
 
+The target shared state vocabulary is `pending -> syncing -> synced`, with
+retryable failure returning to pending and permanent failure blocking the
+session head until explicit resolution/retry. These names map to current
+`completed`/`failed` serialized states; no rename or behavior change is part
+of this audit. Sequence remains stable across retry. Independent device
+sequences do not establish a global order.
+
 One current cancellation race is confirmed in `OfflineDutyRepository`: removing
 evidence only cancels an upload still marked pending. If upload is already
 syncing, local attachment deletion can race the in-flight request; success may
@@ -41,6 +55,13 @@ recreate the local attachment without a queued server delete, while failure
 can leave a retrying operation whose attachment bytes are gone. The new
 consistency design records the recovery/compensation requirement. No source
 fix is made in this audit.
+
+Evidence proposal distinguishes local-only, uploading, uploaded, referenced,
+deletion-pending, deleted and upload-failed. Current evidence rows have no
+client attachment identity/tombstone, and operation status cannot discover
+arbitrary orphan files. Durable delete intent and reconciliation are required
+before local bytes can be discarded safely; see the protocol for details and
+blocked choices.
 
 ## Test Coverage Matrix
 

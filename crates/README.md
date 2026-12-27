@@ -17,6 +17,10 @@ Dependency direction for the Duty use case is `edp-application -> edp-sync -> ed
 
 The queue ownership and backend replay guarantees are analyzed in `docs/offline-queue-consistency-architecture.md`. The recommended target is independent device queues with one local worker and server-coordinated synchronization per Duty session. Current Node idempotency protects retries of the same operation UUID, not equivalent intents created on different devices; do not enable concurrent Rust and TypeScript writers for one session.
 
+The design-only lease/fencing, revision, payload-integrity, queue-head, evidence-reconciliation and compatibility proposal is in `docs/backend-sync-ownership-protocol.md`. No backend contract or Rust queue behavior described there is implemented yet.
+
+The frozen technical contracts, Node route specifications, and PostgreSQL lock order are in `docs/sync-protocol-decision-register.md`, `docs/sync-route-contracts.md`, and `docs/sync-transaction-and-lock-order.md`. They remain design-only; current Node and TypeScript clients are unchanged, and lease enforcement must cover all direct Duty/admin writers before rollout.
+
 ## Windows development
 
 ```powershell

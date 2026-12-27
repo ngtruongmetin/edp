@@ -682,3 +682,332 @@ See `docs/offline-queue-consistency-architecture.md` for the ownership
 comparison, evidence-based idempotency scope, failure matrix, invariants, and
 backward-compatible backend changes proposed for a separately approved phase.
 
+### Backend Sync Ownership Protocol Design Audit (2026-12-27)
+
+Added `docs/backend-sync-ownership-protocol.md` for lease ownership/fencing,
+operation payload integrity, revision checks, queue ordering, evidence
+reconciliation, and backward-compatible rollout. Leases are proposed per
+resolved persisted Duty session, with a monotonic fence checked atomically
+with each protected mutation. The current operation ledger supports
+same-operation replay but does not bind payloads; different IDs remain
+distinct intents. TypeScript failed-head blocking and the Rust selector
+mismatch are documented without changing either worker. Evidence compensation
+requires stable attachment identity and durable reconciliation.
+
+This milestone changed documentation only. No API, schema, Rust coordinator,
+frontend sync, or production adapter changed. Lease duration/cadence, API
+shape, create-session acquisition, revision coverage, canonical hashes,
+failed-head resolution, evidence reference semantics, and rollout cohort are
+BLOCKED for implementation planning. Next, resolve these decisions and write
+route-level contract/transaction examples before an additive backend phase.
+
+### Sync Protocol Decision Freeze And Route Contract Specification (2026-12-27)
+
+Added `docs/sync-protocol-decision-register.md`,
+`docs/sync-route-contracts.md`, and
+`docs/sync-transaction-and-lock-order.md`. Concrete proposals include a 90s
+lease/30s renewal using PostgreSQL time, atomic offline create+lease, opaque
+epoch token plus monotonic fence, session revision for aggregate writes,
+versioned canonical JSON request hashing, no silent failed-head skip,
+immediate referenced state for today's Duty evidence upload, and server-side
+installation cohorts. Every proposal still requires the owner approval stated
+in the register.
+
+The route audit followed Node handlers and SQL across offline and online Duty,
+admin Duty edits/sign/delete, schedule, rules, daily bonus and absence
+exemption routes. Six GET routes also call a helper that inserts missing daily
+Duty sessions. Existing offline operation writes use DB transactions and the
+operation ledger, while multiple direct online/admin writes do not atomically
+cover mutation, signed-state reconciliation and audit log. File writes/deletes
+also cross the SQL transaction boundary. The proposed common order is
+week -> lease -> session(s) -> operation ID -> replay/hash -> revision/business
+checks -> mutation -> ledger -> commit; completed same-ID replay validates
+current lease/auth but ignores the old expected revision. Current routes must
+not be partially enforced until they are migrated to one transaction model.
+
+This audit changed documentation only. No API, schema, source, tests, Rust
+coordinator, frontend sync, dependencies or runtime behavior changed. Its
+remaining route-completeness questions are superseded by the source trace in
+the following write-path audit; external client/deployment/DB access evidence
+still remains BLOCKED.
+
+### EDP Backend Write-Path Completeness Audit (2026-12-27)
+
+Added `docs/backend-write-path-inventory.md` and
+`docs/backend-protocol-coverage-matrix.md`; expanded
+`docs/sync-route-contracts.md` and `docs/sync-transaction-and-lock-order.md`.
+Source tracing confirmed all six route callers of the Duty session materializer,
+the separate auto-create and manual backfill implementations, the live
+frontend `/api/duty/create` caller, request-wide week-status middleware,
+startup repairs, and the in-process scheduler. The inventory also covers
+direct/admin Duty writes, rules import, schedule hierarchy and assignments,
+gradebook/timetable/daily and weekly bonus, absence exemption, settings, period
+score caches, and QA/maintenance SQL.
+
+Current protocol coverage is incomplete for every writer. Offline violation
+routes have transaction plus operation ledger but no lease/fence/revision/hash
+or explicit row lock. Online/admin writes and background/materializer paths
+can bypass that ledger; file effects and signed-state helpers cross transaction
+boundaries. No external cron/job configuration or operator SQL is visible in
+the checked-in source, so those remain BLOCKED rather than declared absent.
+Class deletion is an additional destructive bypass: FK cascades can delete
+persisted Duty rows and ledger aliases while evidence/signature files remain.
+
+This milestone changed documentation only. Pre-existing uncommitted
+documentation from prior milestones remains preserved. No API, schema, source,
+test, Rust coordinator, frontend sync, dependency or production behavior was
+changed. Implementation requires a common transaction boundary for all listed
+writers, shared schedule-key/session locking, versioned scoring inputs,
+evidence outbox/reconciliation, and an enforcement plan for scheduler,
+maintenance and legacy clients.
+
+### Backend Consistency Foundation Design (2026-12-27)
+
+Added `docs/backend-consistency-foundation.md`,
+`docs/session-materialization-design.md`,
+`docs/scoring-versioning-design.md`, and
+`docs/evidence-outbox-design.md`. The foundation classifies all W01-W29 by
+domain, shared tables, target transaction boundary/locks, scoped version
+impact, side effects, and writer dependencies. It specifies bounded local
+transactions rather than a system-wide transaction and keeps lease/fencing as
+a later enforcement layer.
+
+Session creation was initially proposed to use a schedule-key lock. The later
+readiness audit found PostgreSQL's unique `(week_id,date,red_class)` index is
+the duplicate arbiter and no key advisory lock is needed; a week `FOR SHARE`
+lock is proposed only to serialize effective-assignment reads with schedule
+save. GET-triggered creation is retained during the consistency rollout for
+compatibility pending owner decision on explicit initialization. Startup,
+multi-replica scheduler, backfill, offline create and `/api/duty/create` use
+the same materializer. Scoring uses scoped session, assignment, week-state,
+rules, timetable, policy, calendar and score-input versions, with derived
+caches published only from a still-current input snapshot. Evidence and
+signature bytes are proposed to use transactional lifecycle/outbox records and
+idempotent post-commit reconciliation.
+
+Class deactivation/deletion, historical retention, GET semantics, version
+conflict behavior, cache close behavior, attachment retention and backfill
+policy remain owner decisions. No schema, API, source, runtime behavior,
+dependency, migration or test changed. Existing uncommitted work was preserved.
+Verification was documentation cross-reference and W01-W29 coverage review;
+no tests were run for this design-only milestone.
+
+### Session Materialization Implementation Readiness Audit (2026-12-27)
+
+Added `docs/session-materialization-implementation-plan.md` and
+`docs/session-materialization-test-plan.md`; updated
+`docs/session-materialization-design.md`. Source tracing covered the six GET
+callers, startup/midnight scheduler, backfill CLI, online create and offline
+create/claim, plus PostgreSQL constraints and schedule assignment updates.
+
+The unique index on `(week_id,date,red_class)` is sufficient to arbitrate
+concurrent session inserts under PostgreSQL; `WHERE NOT EXISTS` is not itself
+a lock. No schedule-key advisory lock is proposed. A week `FOR SHARE` lock is
+proposed only when reading effective assignments, because schedule save takes
+`FOR UPDATE` on that same week row. Materialization is insert-if-absent and
+must preserve an existing session. The audit also found GET materialization
+is not consistently awaited, backfill does not reject closed weeks, offline
+create accepts client `created_at`, and alias conflict paths do not all verify
+existing mappings. Session rows do not snapshot school year/semester, and the
+current week update route can change `month_id` when session dates remain the
+same; historical period attribution needs a separate owner policy.
+
+Readiness is **BLOCKED** for complete W01-W05 implementation pending owner
+decisions on alias ownership/conflicts, timestamp compatibility, GET
+failure/timing, backfill closed-week policy and deletion races. No source,
+API, schema, migration, test code or runtime behavior changed. Verification
+was source/SQL trace, W01-W05 crosswalk and documentation consistency review;
+tests were specified but not run.
+
+### Owner Decisions And School-Year Lifecycle Alignment (2026-12-27)
+
+Historical status at this milestone; the owner later closed the annual purge
+boundary and the technical lifecycle decisions in the final closure entry.
+
+Recorded the owner's choices in
+`docs/session-materialization-decision-register.md`: SM-01=B, SM-05=A,
+SM-06=A, SM-07=A, SM-08=C, SM-10=C, SM-12=C, SM-13=A*, SM-14=B and
+SM-15=A*. SM-01/05/06/07/08/10/12/14 are policy-approved. SM-13/15 are
+approved for the active school year but remain `NEEDS_CLARIFICATION` at the
+year-end purge boundary. SM-09 timestamp storage, SM-11 reopen/repair audit,
+and SM-16 delete/reset recovery remain `BLOCKED_BY_SOURCE`.
+
+Source review found no checked-in school-year reset/runbook or class reset
+seed command. Account reset scripts only change credentials/PINs; account/admin
+seed scripts do not seed classes. `initDb()` upserts the fixed 2026-2027,
+semester 1 and 09/2026 hierarchy, so it can recreate that hierarchy after
+deletion. Classes are globally name-unique with no school-year ID; session
+aliases and operation ledger have no generation key and cascade with deleted
+sessions. Class/session delete cascades database metadata but does not clean
+duty evidence/signature bytes. Existing week reopen/close endpoints update a
+single mutable `closed_at` rather than retaining a reset/repair event history.
+
+G1 remains **BLOCKED**. Owner policy for GET, closed-week repair and
+prospective deactivation is resolved, but tombstone/reset generation, stale
+offline request rejection, filesystem reconciliation, the actual annual reset
+sequence, startup seed behavior and PostgreSQL lifecycle tests are unresolved.
+This milestone changed documentation only. Source/API/schema/migration/runtime
+were not changed; no tests or database operations were run. Cross-reference,
+writer coverage, link and whitespace checks plus `git diff --check` remain the
+verification scope.
+
+### Session Materialization Owner Decision Freeze And Gate (2026-12-27)
+
+Added `docs/session-materialization-decision-register.md` and
+`docs/session-materialization-implementation-gates.md`; updated the session
+materialization design/implementation/test plans. The register distinguishes
+`OWNER_REQUIRED`, `ENGINEERING_DECISION`, `BLOCKED_BY_SOURCE` and `APPROVED`;
+no item is marked `APPROVED` because no owner confirmation was supplied.
+Engineering proposals include no advisory lock for the session key, valid
+non-null date validation, week `FOR SHARE` only for effective-assignment
+coordination, explicit alias conflict failure, and insert-if-absent preservation.
+
+Gate G1 for W01-W03, G2 for W04-W05 and G3 for W06-W14 are all BLOCKED.
+Unresolved policy covers GET side effects/wait/error mapping, alias claim
+authority, offline timestamp semantics, closed-week backfill, class
+deactivation, historical period attribution and delete/recreate/retention.
+Source shows FK cascades remove database references on session/class delete,
+but evidence/signature bytes have no outbox cleanup and deletion has no durable
+tombstone. The W01-W05 target rows in the consistency foundation, inventory
+crosswalk and coverage matrix were aligned to the no-advisory-lock design.
+No source, API, schema, migration, runtime behavior or tests changed. Document
+links, writer scope and whitespace were checked; `git diff --check` was clean.
+
+### School-Year Lifecycle And G1 Reassessment (2026-12-27)
+
+Historical status at this milestone; the final lifecycle closure entry below
+supersedes its open-decision list.
+
+The owner's later confirmation supersedes the preceding waiting state:
+SM-01=B, SM-05=A, SM-06=A, SM-07=A, SM-08=C, SM-10=C, SM-12=C and SM-14=B
+are `APPROVED`. SM-13=A* and SM-15=A* are approved for in-year archive/
+tombstone behavior but remain `NEEDS_CLARIFICATION` for annual reset/purge
+scope. SM-09 timestamp storage and SM-11 reopen/repair audit remain
+`BLOCKED_BY_SOURCE`.
+
+The lifecycle audit found no school-year reset/runbook or class seed command in
+the repository. Account reset scripts only reset credentials/PINs. `initDb()`
+still upserts fixed 2026-2027/09-2026 hierarchy. Classes are global-name unique
+and not year-scoped; aliases/operation IDs have no generation marker. FK
+cascades delete DB references but not evidence/signature bytes. A reopened
+week is also interpreted inconsistently: the GET path uses synchronized week
+status, while `dutyAutoCreate.isWeekClosed()` treats any `week_closings` row as
+closed even when `closed_at` is NULL; backfill does not check closure.
+The owner-approved reopen -> repair -> reclose path therefore also needs an
+engineering correction and PostgreSQL test for reopened-week adapter parity.
+
+G1 remains **BLOCKED** by absent reset source/epoch/tombstone/file
+reconciliation, startup default behavior and lifecycle tests. No code, API,
+schema, migration or runtime behavior changed. No tests or database operations
+were run; only source/document trace and documentation checks were performed.
+
+### School-Year Lifecycle, Reset And Bootstrap Design (2026-12-27)
+
+Added [`docs/school-year-lifecycle-architecture.md`](docs/school-year-lifecycle-architecture.md),
+[`docs/year-end-reset-design.md`](docs/year-end-reset-design.md),
+[`docs/school-year-bootstrap-design.md`](docs/school-year-bootstrap-design.md),
+[`docs/school-year-reset-test-plan.md`](docs/school-year-reset-test-plan.md),
+and [`docs/school-year-lifecycle-decision-register.md`](docs/school-year-lifecycle-decision-register.md).
+The proposal uses one active writer generation and a server-controlled
+monotonic epoch; operation envelopes carry year and generation and the backend
+validates these with operation identity/hash and lease/fence before mutation.
+Durable closed-generation receipts must outlive session alias/ledger purge.
+Reset is resumable with preflight, cutoff/drain, snapshot, bounded FK-scoped
+database work, committed file-outbox reconciliation and final verification.
+Seed uses a stable batch ID, year-scoped class identity and post-seed
+validation before activation.
+
+Source trace confirms `initDb()` runs at every server startup and upserts the
+fixed 2026-2027, semester 1 and 09/2026 hierarchy; startup after deleting those
+rows can recreate them. Class names are globally unique and classes lack
+`school_year_id`; class, session, alias and ledger deletion cannot define
+complete year scope. Summary/cache tables use text period keys without
+hierarchy FKs. Duty, absence and support files are outside SQL transaction
+state, while FK cascades can erase metadata and operation ledger references.
+No checked-in annual reset workflow or class seed command exists. Retention,
+queue disposition, account/class rollover, support policy, external operator
+SQL and production FK state remain owner/source blockers.
+
+Updated the session materialization decision register with SM-21 and aligned
+G1 gates, backend consistency foundation, write-path inventory, protocol
+coverage matrix and session materialization design. G1 remains **BLOCKED**
+until owner lifecycle choices, generation and receipt storage, reset source,
+startup behavior, file reconciliation, compatibility rollout and PostgreSQL
+recovery tests are resolved. This milestone changed documentation only. No
+source, API, schema, migration, database, seed/reset or runtime behavior was
+changed; no tests or database operations were run.
+
+### Owner Confirmation: Complete School-Year Purge (2026-12-27)
+
+The owner explicitly approved **SY-03** and **SY-09**. At year end, all
+old-year operational records must be deleted from the active EDP database,
+including classes, assignments, Duty sessions, violations, scoring,
+attendance/absence, reports, caches, aliases, operation ledgers and every
+other school-year-specific record. Active EDP must not provide a queryable
+historical school-year archive. Old-year evidence, signatures, absence
+evidence and all other school-year-specific attachment bytes and metadata must
+also be deleted. Reset cannot complete until committed idempotent cleanup and
+full database/filesystem zero-old-year verification pass.
+
+Only explicitly identified platform-level data needed for the next year
+survives, including platform identities/credentials and global configuration
+where applicable. Class/account associations and the authoritative seed
+manifest still need SY-10/SY-12 decisions. The backend retains only a minimal
+platform monotonic generation high-water mark to reject stale requests before
+operation lookup; old-year aliases, ledgers, receipts and payload hashes are
+purged. Old-generation retries receive `GENERATION_CLOSED`, including retries
+whose original response was lost. New-year class names may repeat with new
+immutable class IDs after old identities are purged.
+
+Backups are separate from active EDP and are not an in-app archive. SY-15 now
+requires encrypted backup and isolated restore verification; deployment must
+configure destination/access/retention or reset stays blocked. SY-02/08/10/12/13
+are closed technical decisions recorded in the lifecycle register. SY-07/SY-11
+remain source/deployment inventory tasks. G1 remains **BLOCKED** because the
+generation fence, deployed FK/storage inventory, file reconciler, startup
+gating and PostgreSQL recovery tests are not implemented or verified.
+Documentation only; no source, API, schema, migration, database or runtime
+behavior changed.
+
+### Final Lifecycle Design Closure And Implementation Handoff (2026-12-27)
+
+The owner-approved purge policy remains unchanged: no old-year operational
+database records or managed files remain in active EDP, and no in-app
+historical archive exists. Platform identities/configuration needed for the
+next year survive; classes receive new IDs even when display names repeat.
+Only the platform generation high-water control survives from old-year
+fencing; old aliases, operation ledgers and receipts are purged. Old-generation
+requests are rejected before any alias/session/operation lookup.
+
+Closed technical decisions: SY-02 queue handling drains/requires explicit
+discard for reachable devices before cutoff; server-side syncing/unknown work
+blocks, while unreachable local queues are handled by generation fencing and
+clear/rebootstrap on return. SY-10 keeps account identities, clears old class
+links and reapplies a verified roster mapping without name matching. SY-12
+requires a versioned manifest, batch ID/digest and approved scoring snapshot;
+no silent scoring-rule inheritance. SY-13 keeps scheduled maintenance active
+through all reset, seed, account, score, permission and zero-old-year checks;
+no fixed duration. SY-15 requires encrypted external backup and isolated
+restore verification before purge; destination/access/retention are deployment
+configuration and not an in-app archive. SY-07/SY-11 remain source/deployed
+environment audit tasks, not unresolved policy questions.
+
+Added [`docs/school-year-lifecycle-implementation-plan.md`](docs/school-year-lifecycle-implementation-plan.md)
+as the phase-by-phase source handoff: deployed inventory and backup setup;
+lifecycle schema/startup gate; backend mutation fence; Node/Rust queue
+contract; materialization; DB purge; outbox/filesystem; idempotent seed,
+account mapping and scoring; admin workflow; staged rollout/recovery. It names
+actual source paths, proposed migrations/routes, lifecycle->week->lease->session
+lock order, tests and per-phase DoD. The maintenance announcement has a
+pre-cutoff sync/discard window; after cutoff every mutation is rejected.
+
+No owner policy remains open in SY-02/03/08/09/10/12/13. Every mutation also
+carries a server-signed generation capability bound to installation/class/year;
+it supplements session authentication and prevents an old queue from changing
+only its generation field. SY-15 requires the
+specified deployment configuration. G1 remains **BLOCKED** pending source and
+deployed catalog/runbook/file-root audit, schema/API implementation, full
+generation enforcement, and recovery/zero-row/zero-file tests. This closure
+changed documentation only; no source, API, schema, migration, database,
+runtime, reset or seed action was performed. No commit was created.
+

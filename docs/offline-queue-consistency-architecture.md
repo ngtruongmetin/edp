@@ -18,6 +18,12 @@ writes but do not serialize a multi-operation queue workflow.
 This is an architecture audit. No API, database, TypeScript sync, or production
 Rust adapter changes are included.
 
+The lease protocol, stale-request fencing, integrity/revision distinctions,
+evidence compensation, compatibility rollout and unresolved decisions are
+specified in [`backend-sync-ownership-protocol.md`](backend-sync-ownership-protocol.md).
+It is design-only; Node currently has no lease, revision precondition, or
+stale-worker fencing.
+
 ## Ownership Models
 
 | Model | Queue ownership | Benefits | Costs and EDP fit |
@@ -26,10 +32,12 @@ Rust adapter changes are included.
 | B. Independent device queues | Each install owns its own operation UUIDs and sequence; server reconciles applied work | Supports offline capture on every platform; one device can be absent without blocking another | Sequences are device-local. Same-operation retry is supported by existing backend records; equivalent intents from different devices are not generally deduplicated. Requires server-side conflict/ownership policy before concurrent sync. |
 
 Use B for offline queue ownership, plus one worker per local queue and a future
-server-issued lease per persisted Duty session during sync. Use optimistic
-session revisions for stale writes after the lease changes hands. The lease
-coordinates writers; operation IDs handle retry identity; revisions detect
-stale intent. These solve different problems.
+server-issued lease per resolved persisted Duty session during sync. A lease
+needs a monotonically increasing fencing generation checked in the same
+transaction as each mutation; a boolean lock cannot stop a paused stale
+worker. Use optimistic session revisions for stale intent after ownership
+changes. The lease serializes writers, operation IDs handle retry identity,
+and revisions detect stale intent. These solve different problems.
 
 ## Current Ownership And Identity
 
@@ -228,6 +236,13 @@ sequenceDiagram
 
 ## Backend Gaps And Smallest Future-Compatible Changes
 
+The detailed proposal in
+[`backend-sync-ownership-protocol.md`](backend-sync-ownership-protocol.md)
+supersedes lease and endpoint details below where they differ. In particular,
+lease ownership is keyed by resolved server `duty_sessions.id`, includes a
+persistent fence, and is checked inside mutation transactions. The suggestions
+here remain unimplemented and are not an API/schema decision.
+
 No backend change is made in this milestone. For a separately approved backend
 phase, preserve existing routes and responses while adding the following
 capabilities:
@@ -236,21 +251,20 @@ capabilities:
    `duty_offline_operations`; compare it on same-ID replay and return the
    existing 409 contract when one operation ID is reused with different
    content. Old rows without a hash continue their current replay behavior.
-2. **Cross-device serialization:** add an expiring sync lease keyed by resolved
-   server `duty_sessions.id`, with a stable installation ID as lease owner.
-   Add backward-compatible acquire/renew/release endpoints and require the
-   lease token on writes for sessions opted into coordinated sync. The alias
-   UUID itself is not a lease key because multiple aliases can map to one
-   session.
+2. **Cross-device serialization:** add an expiring lease keyed by resolved
+   server `duty_sessions.id`, a stable installation ID, opaque epoch token and
+   persistent monotonic fencing number. Validate token/fence/expiry inside
+   each write transaction. The alias UUID itself is not a lease key because
+   multiple aliases can map to one session.
 3. **Stale-write detection:** add a session revision integer with default zero;
    expose it in bootstrap/reconciliation responses and accept optional
    `expected_revision` on mutations. Under row lock, compare and increment it
    in the same transaction. Legacy clients that omit the field keep existing
    behavior until their rollout group is switched to required revision checks.
-4. **External file cleanup:** in a future patch, remove a file written by a
-   duplicate upload request that loses the ledger race, and provide cleanup for
-   files left after database commit followed by process exit. Keep existing
-   response JSON unchanged.
+4. **External file cleanup:** use stable client attachment identity, staged
+   writes, durable deletion intent and reconciliation/janitor coverage for
+   files left after database/process failure. Keep existing response fields
+   unchanged and add lifecycle fields only additively.
 
 Session create already has database uniqueness for week/date/red-class and
 client ID; violation add already has a unique violation client ID. Do not add a
@@ -280,4 +294,7 @@ Current status: backend same-operation ledger and session/violation uniqueness
 are real and verified from source/schema. Cross-device intent deduplication,
 session revision conflicts, server sync leases, and complete file-effect
 recovery are not implemented. Production adapters remain out of scope until
-those ownership and compatibility contracts are resolved.
+those ownership and compatibility contracts are resolved. Lease lifetime/API
+shape, create-session acquisition, revision participation, canonical hashing,
+failed-head resolution, evidence reference lifecycle, and rollout cohort
+remain BLOCKED decisions. No behavior changed.
