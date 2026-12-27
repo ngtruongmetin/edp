@@ -1,6 +1,6 @@
 use std::{future::Future, pin::Pin};
 
-use edp_core::{DutyOperation, QueueError};
+use edp_core::{DutyOperation, DutyQueueStatus, QueueError};
 use thiserror::Error;
 
 pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -22,8 +22,8 @@ pub trait DutyOperationGateway: Send + Sync {
 }
 
 pub trait DutySyncClock: Send + Sync {
-    fn now_ms(&self) -> u64;
-    fn timestamp(&self) -> String;
+    fn now_ms(&self) -> Result<u64, String>;
+    fn timestamp(&self) -> Result<String, String>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,16 +52,39 @@ impl GatewayError {
 pub enum ApplicationError {
     #[error("duty operation store failed: {0}")]
     Store(String),
+    #[error("duty sync clock failed: {0}")]
+    Clock(String),
     #[error("duty operation transition failed: {0}")]
     Domain(#[from] QueueError),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DutyOperationSyncResult {
+    Completed,
+    RetryScheduled {
+        retry_count: u32,
+        next_attempt_at_ms: u64,
+        message: String,
+    },
+    PermanentlyFailed {
+        retry_count: u32,
+        message: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DutyOperationOutcome {
+    pub operation_id: String,
+    pub result: DutyOperationSyncResult,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DutySyncOutcome {
     pub attempted: usize,
     pub completed: usize,
     pub retry_scheduled: usize,
     pub permanently_failed: usize,
+    pub operations: Vec<DutyOperationOutcome>,
 }
 
 pub struct DutySyncCoordinator<S, G, C> {
@@ -93,43 +116,72 @@ where
                 .load_operations()
                 .await
                 .map_err(ApplicationError::Store)?;
-            let ready = edp_sync::ready_operations(&operations, self.clock.now_ms());
-            if ready.is_empty() {
+            if !operations.iter().any(|operation| {
+                matches!(
+                    operation.status,
+                    DutyQueueStatus::Pending | DutyQueueStatus::Syncing
+                )
+            }) {
                 break;
             }
+            let now_ms = self.clock.now_ms().map_err(ApplicationError::Clock)?;
+            let Some(mut operation) = edp_sync::ready_operations(&operations, now_ms)
+                .into_iter()
+                .next()
+            else {
+                break;
+            };
 
-            for mut operation in ready {
-                operation.mark_syncing()?;
-                self.store
-                    .save_operation(&operation)
-                    .await
-                    .map_err(ApplicationError::Store)?;
-                outcome.attempted += 1;
+            operation.mark_syncing()?;
+            self.store
+                .save_operation(&operation)
+                .await
+                .map_err(ApplicationError::Store)?;
+            outcome.attempted += 1;
 
-                match self.gateway.submit(&operation).await {
-                    Ok(()) => {
-                        operation.mark_completed(self.clock.timestamp())?;
-                        self.store
-                            .save_operation(&operation)
-                            .await
-                            .map_err(ApplicationError::Store)?;
-                        outcome.completed += 1;
-                    }
-                    Err(error) => {
-                        operation.mark_failed(
-                            error.message,
-                            self.clock.now_ms(),
-                            error.retryable,
-                        )?;
-                        self.store
-                            .save_operation(&operation)
-                            .await
-                            .map_err(ApplicationError::Store)?;
-                        if error.retryable {
-                            outcome.retry_scheduled += 1;
-                        } else {
-                            outcome.permanently_failed += 1;
-                        }
+            match self.gateway.submit(&operation).await {
+                Ok(()) => {
+                    operation
+                        .mark_completed(self.clock.timestamp().map_err(ApplicationError::Clock)?)?;
+                    self.store
+                        .save_operation(&operation)
+                        .await
+                        .map_err(ApplicationError::Store)?;
+                    outcome.completed += 1;
+                    outcome.operations.push(DutyOperationOutcome {
+                        operation_id: operation.id.to_string(),
+                        result: DutyOperationSyncResult::Completed,
+                    });
+                }
+                Err(error) => {
+                    operation.mark_failed(
+                        error.message.clone(),
+                        self.clock.now_ms().map_err(ApplicationError::Clock)?,
+                        error.retryable,
+                    )?;
+                    self.store
+                        .save_operation(&operation)
+                        .await
+                        .map_err(ApplicationError::Store)?;
+                    if error.retryable {
+                        outcome.retry_scheduled += 1;
+                        outcome.operations.push(DutyOperationOutcome {
+                            operation_id: operation.id.to_string(),
+                            result: DutyOperationSyncResult::RetryScheduled {
+                                retry_count: operation.retry_count,
+                                next_attempt_at_ms: operation.next_attempt_at_ms,
+                                message: error.message,
+                            },
+                        });
+                    } else {
+                        outcome.permanently_failed += 1;
+                        outcome.operations.push(DutyOperationOutcome {
+                            operation_id: operation.id.to_string(),
+                            result: DutyOperationSyncResult::PermanentlyFailed {
+                                retry_count: operation.retry_count,
+                                message: error.message,
+                            },
+                        });
                     }
                 }
             }
@@ -138,6 +190,9 @@ where
         Ok(outcome)
     }
 }
+
+#[cfg(test)]
+mod audit_tests;
 
 #[cfg(test)]
 mod tests {
@@ -246,12 +301,12 @@ mod tests {
     struct FakeClock;
 
     impl DutySyncClock for FakeClock {
-        fn now_ms(&self) -> u64 {
-            10
+        fn now_ms(&self) -> Result<u64, String> {
+            Ok(10)
         }
 
-        fn timestamp(&self) -> String {
-            "2026-12-27T00:00:00Z".into()
+        fn timestamp(&self) -> Result<String, String> {
+            Ok("2026-12-27T00:00:00Z".into())
         }
     }
 
@@ -307,6 +362,16 @@ mod tests {
                 completed: 2,
                 retry_scheduled: 0,
                 permanently_failed: 0,
+                operations: vec![
+                    DutyOperationOutcome {
+                        operation_id: first_id.to_string(),
+                        result: DutyOperationSyncResult::Completed,
+                    },
+                    DutyOperationOutcome {
+                        operation_id: second_id.to_string(),
+                        result: DutyOperationSyncResult::Completed,
+                    },
+                ],
             }
         );
         let events = store.events();

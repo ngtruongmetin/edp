@@ -3,7 +3,7 @@
 The Rust workspace lives at the repository root and is added alongside the existing web frontend and Node backend.
 
 - `edp-core` contains platform-independent EDP domain types and queue transitions.
-- `edp-application` coordinates use cases through platform-neutral ports. Its first Duty slice coordinates persisted offline queue operations with a backend gateway; it does not own authorization or persistence implementations.
+- `edp-application` coordinates use cases through platform-neutral ports. Its Duty slice reloads after each operation and coordinates offline queue state with a gateway; it does not own authorization or persistence implementations.
 - `edp-api` adapts the existing `/api` REST contract and accepts a session-cookie storage adapter.
 - `edp-sync` selects due operations while preserving per-session ordering.
 - `edp-mobile-ffi` is the UniFFI boundary for future Kotlin and Swift clients.
@@ -11,7 +11,11 @@ The Rust workspace lives at the repository root and is added alongside the exist
 
 The backend remains authoritative for account permissions, scoring, schedule state, and writes. Local queue state is not an authorization boundary.
 
-Dependency direction for the Duty use case is `edp-application -> edp-sync -> edp-core`, with `edp-application -> edp-core`. Adapters implement application ports; the application crate has no HTTP, database, browser, GPUI, runtime, or platform dependency. The current browser IndexedDB sync engine remains active until a concrete Rust queue and gateway adapter is introduced.
+Dependency direction for the Duty use case is `edp-application -> edp-sync -> edp-core`, with `edp-application -> edp-core`. Adapters implement application ports; the application crate has no HTTP, database, browser, GPUI, runtime, or platform dependency. Its clock is fallible, and its result includes aggregate counts plus per-operation outcomes. The current browser IndexedDB sync engine remains active until a concrete Rust queue and gateway adapter is introduced.
+
+`DutySyncCoordinator` is covered with deterministic fake ports. Its production adapter gaps and the TypeScript/Node contract comparison are tracked in `docs/duty-sync-production-adapter-design.md`; the Rust gateway and durable local queue are not yet implemented.
+
+The queue ownership and backend replay guarantees are analyzed in `docs/offline-queue-consistency-architecture.md`. The recommended target is independent device queues with one local worker and server-coordinated synchronization per Duty session. Current Node idempotency protects retries of the same operation UUID, not equivalent intents created on different devices; do not enable concurrent Rust and TypeScript writers for one session.
 
 ## Windows development
 

@@ -613,10 +613,11 @@ report statements that called it uncommitted describe an earlier snapshot.
 orchestration use case and ports for queue storage, gateway submission, and
 time. It persists `syncing` before calling the gateway and records success,
 retryable failure, or permanent failure using `edp-core` state transitions.
-The coordinator reloads the queue after each batch, so successful earlier work
-can unlock later work in the same session; a delayed retry blocks later
-operations for that session. Store errors stop the run. The application layer
-does not infer authorization from client-supplied owner data.
+The coordinator reloads the queue after each operation, so successful earlier
+work can unlock later work in the same session and stale selections are not
+sent after reconciliation changes the queue. A delayed retry blocks later
+operations for that session. Store and clock errors stop the run. The
+application layer does not infer authorization from client-supplied owner data.
 
 The coordinator is covered with fake ports. Rust clients can depend on the
 crate, but production Rust queue and Duty gateway adapters do not exist yet.
@@ -631,4 +632,53 @@ sequence. Admin day/week screens exist in source but are not routed from
 `frontend/src/App.tsx`; no route restoration or deletion was made. The current
 frontend audit reports 26 advisories, including eight high. Three high package
 paths remain in `npm audit --omit=dev`; no dependency update was applied.
+
+### Duty Sync Production Adapter Audit (2026-12-27)
+
+This audit started from commit `0c3d24c` with a clean worktree; all changes in
+this section are the current uncommitted Phase 1 work.
+
+Phase 1 expanded `edp-application` tests to 19 cases. The coordinator now
+processes one operation per queue load, persists `syncing` before gateway
+submission, reloads after each response, and returns both summary counts and
+per-operation outcomes. Its clock can report failures. Tests cover empty/due
+queues, terminal input states, load/save/clock failures, gateway outcomes,
+retry ordering, independent-session progress, replay after uncertain local
+persistence, and stale queue mutation during a gateway call. Payload business
+validation and application-level domain-transition errors remain server/core
+boundaries respectively; the latter cannot be reached from the current
+`edp-sync` selector.
+
+`docs/duty-sync-production-adapter-design.md` records the TypeScript IndexedDB
+and Node contract comparison. The current Rust ports are insufficient for
+production parity: they lack atomic queue claims, session/attachment hydration,
+typed gateway receipts, and startup operation reconciliation. Cross-client
+single-writer ownership is also unresolved. No production adapter or GPUI sync
+wiring was added; Node remains authoritative and the TypeScript engine remains
+active. No API, schema, frontend dependency, or npm lockfile changed.
+
+### Offline Queue Ownership And Consistency Audit (2026-12-27)
+
+This follow-up preserves all existing Phase 1 work above. Source/schema audit
+verified `duty_offline_operations.operation_id` is a PostgreSQL primary key;
+the ledger records operation type, session client alias, response JSON, and
+timestamp, and its row is transactionally written with ledger-backed mutations.
+The ledger has no request-payload hash and cascades with its client alias.
+Same-ID/same-scope retry is protected; equivalent operations created separately
+on two devices are not generally deduplicated. Session creation additionally
+has a unique week/date/red-class constraint and violations have a unique
+client UUID.
+
+The audit recommends independent per-device queues for offline capture, with
+one local worker per queue and a future server-side lease per resolved Duty
+session before concurrent devices synchronize. The current backend does not
+provide that lease or optimistic session revisions. The Rust selector also
+allows a later operation to pass a permanent failed head, unlike TypeScript;
+this must be resolved before Rust can drain an existing queue. A TypeScript
+in-flight evidence cancellation race is documented. No production adapter,
+Node/API/schema change, frontend sync change, or commit was made.
+
+See `docs/offline-queue-consistency-architecture.md` for the ownership
+comparison, evidence-based idempotency scope, failure matrix, invariants, and
+backward-compatible backend changes proposed for a separately approved phase.
 

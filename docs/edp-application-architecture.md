@@ -72,9 +72,10 @@ provides timestamps. It uses `edp-sync` to select due work per session and
 The coordinator persists `syncing` before gateway submission. A successful
 submission is persisted as completed. Gateway errors carry an adapter-decided
 retryability flag; core applies the existing retry schedule. The coordinator
-reloads the queue after each batch, allowing a completed operation to unlock
-the next one in its session. A retry-delayed operation blocks later operations
-in that session while independent sessions can continue. A store failure
+reloads the queue after each processed operation, allowing a completed
+operation to unlock the next one in its session and preventing stale selections
+from being sent. A retry-delayed operation blocks later operations in that
+session while independent sessions can continue. A store failure
 aborts before sending if the pre-send state could not be saved.
 
 If a remote write succeeds but saving completion fails, a later run may submit

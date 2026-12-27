@@ -1,6 +1,7 @@
 mod duty_sync;
 
 pub use duty_sync::{
-    ApplicationError, DutyOperationGateway, DutyOperationStore, DutySyncClock, DutySyncCoordinator,
-    DutySyncOutcome, GatewayError, PortFuture,
+    ApplicationError, DutyOperationGateway, DutyOperationOutcome, DutyOperationStore,
+    DutyOperationSyncResult, DutySyncClock, DutySyncCoordinator, DutySyncOutcome, GatewayError,
+    PortFuture,
 };
