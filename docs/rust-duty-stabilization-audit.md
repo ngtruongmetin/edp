@@ -186,3 +186,63 @@ manifest contains the hashed WASM asset. The root Docker context is filtered by
 manual browser check because no browser test package is installed. No
 authenticated live API request was made; route-shaped parity fixtures follow
 the checked route implementation. Do not commit.
+
+## Integration Follow-up (2026-12-27)
+
+- Playwright was available in the environment. Against a fresh production Nginx
+  image, a forced first WASM request failure showed the retry error view; clicking
+  Retry made a second WASM request and mounted the app. The service worker then
+  cached the hashed WASM asset and an offline reload mounted the app shell without
+  page errors. This validates app-shell/WASM availability only, not offline duty
+  operations or sync.
+- A remaining admin add-violation score preview in TypeScript was routed through
+  the WASM adapter. No other `score_delta * quantity` scoring expression remains
+  in the React source after the follow-up scan.
+- Same-major updates moved Axios to 1.23.0, PostCSS to 8.5.35, and React Router
+  to 7.18.8. Vitest, lint, frontend build, and Docker build passed afterward.
+  The current npm audit is 26 advisories (3 low, 15 moderate, 8 high, 0 critical);
+  remaining package paths are listed in `docs/edp-integration-testing-report.md`.
+- At the initial pass, public `/api/classes` and `/api/schedule/all` returned
+  200 and unauthenticated
+  `/api/auth/me` returned 401. `EDP_API_BASE_URL` was unset during workspace tests,
+  so the optional live Rust API test returned early. Authenticated duty parity
+  and role regression remain blocked; no credentials or database writes were
+  used. `cargo audit` is not installed.
+
+## Local Database Follow-up (2026-12-27)
+
+- The worktree was checked before local testing. `.env` host settings and the
+  running Compose backend identified local database `edp`; PostgreSQL was
+  healthy. No account reset or schema change was made. Existing admin and class
+  role password hashes were used through the official login routes.
+- Auth success and `/auth/me` logs were changed to omit session IDs. The local
+  backend image was rebuilt and its container was recreated. The frontend was
+  later rebuilt and recreated separately. PostgreSQL and its volume were left in
+  place.
+- The live test exposed and fixed `edp-api` dropping an internally owned Tokio
+  runtime inside the async caller. API methods now await reqwest on the caller's
+  runtime and Tokio is test-only; workspace and live authenticated tests pass.
+- The live `edp-api` test ran with process-only environment variables and passed
+  admin plus `gvcn`, `ban_can_su`, and `co_do` login, `/auth/me`, and logout.
+  Admin read 41 classes, four schedule weeks, and week 19. A real five-violation
+  payload from session 1510 produced `-45` in backend aggregate and WASM.
+- Role checks verified own-class week reads, 403 on admin/cross-role routes, and
+  404 when cờ đỏ class `10A1` requested cờ đỏ session 1511 owned by `10A2`.
+- A temporary `QAR*`/`QAD*` fixture exercised offline session create and
+  violation add/update/delete with duplicate operation retries. Reload returned
+  the updated quantity; WASM and backend aggregate both returned `-30`. The
+  temporary classes and cascading data were deleted, and
+  `offline_duty_enabled` returned to its original value `0`.
+- A second temporary current-week fixture exercised the cờ đỏ React duty page
+  offline. Its edit stayed local until reconnect, one sync returned 200, and
+  reload showed quantity 2 and WASM score `-20`. The exact QA week, classes,
+  account, session, and violation were removed afterward.
+- Playwright checked the admin, GVCN, ban cán sự, and cờ đỏ pages. Admin login
+  survived reload; the scoring preview showed `-30` for a `-10` rule at quantity
+  three without submitting a write. The baseline and current PWA builds were
+  served at the same local origin; the worker and JS bundle changed while the
+  WASM binary remained identical, then offline reload succeeded.
+- `cargo audit` scanned 731 locked dependencies with zero vulnerability
+  advisories and three unmaintained warnings (`basic-toml`, `paste`, and
+  `ttf-parser`). The npm audit remains at 26 advisories (3 low, 15 moderate,
+  8 high, 0 critical); details are in the integration report.

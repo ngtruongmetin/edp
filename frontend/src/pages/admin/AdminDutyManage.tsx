@@ -716,7 +716,10 @@ export default function AdminDutyManage() {
   const selectedNewViolationRule = newViolationRule
     ? rules.find((rule) => Number(rule.id) === Number(newViolationRule))
     : null
-  const newViolationScore = Number(selectedNewViolationRule?.score_delta || 0) * newViolationQty
+  const newViolationScore = effectiveViolationScore({
+    score_delta: selectedNewViolationRule?.score_delta,
+    quantity: newViolationQty,
+  })
 
   return (
     <div className="min-h-screen flex flex-col bg-[radial-gradient(circle_at_top,#edf5ff_0%,#f8fbff_34%,#f3f6fb_100%)]">

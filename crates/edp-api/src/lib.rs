@@ -54,7 +54,6 @@ pub struct ApiClient {
     base_url: String,
     client: Client,
     sessions: Arc<dyn SessionStore>,
-    runtime: Arc<tokio::runtime::Runtime>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -112,15 +111,10 @@ impl ApiClient {
             return Err(ApiError::InvalidBaseUrl(base_url.to_owned()));
         }
         let client = Client::builder().build()?;
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| ApiError::Runtime(error.to_string()))?;
         Ok(Self {
             base_url: base_url.to_owned(),
             client,
             sessions,
-            runtime: Arc::new(runtime),
         })
     }
 
@@ -211,19 +205,11 @@ impl ApiClient {
         Ok(response.weeks)
     }
 
-    async fn get<T: DeserializeOwned + Send + 'static>(&self, path: &str) -> Result<T, ApiError> {
-        let api = self.clone();
-        let path = path.to_owned();
-        self.runtime
-            .spawn(async move { api.get_inner(&path).await })
-            .await
-            .map_err(|error| ApiError::Runtime(error.to_string()))?
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        self.get_inner(path).await
     }
 
-    async fn get_inner<T: DeserializeOwned + Send + 'static>(
-        &self,
-        path: &str,
-    ) -> Result<T, ApiError> {
+    async fn get_inner<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         let mut request = self.client.get(format!("{}{path}", self.base_url));
         if let Some(cookie) = self
             .sessions
@@ -237,22 +223,17 @@ impl ApiClient {
         self.decode(response).await
     }
 
-    async fn post<T: DeserializeOwned + Send + 'static, B: Serialize>(
+    async fn post<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,
         body: &B,
     ) -> Result<T, ApiError> {
-        let api = self.clone();
-        let path = path.to_owned();
         let body =
             serde_json::to_value(body).map_err(|error| ApiError::Runtime(error.to_string()))?;
-        self.runtime
-            .spawn(async move { api.post_inner(&path, &body).await })
-            .await
-            .map_err(|error| ApiError::Runtime(error.to_string()))?
+        self.post_inner(path, &body).await
     }
 
-    async fn post_inner<T: DeserializeOwned + Send + 'static>(
+    async fn post_inner<T: DeserializeOwned>(
         &self,
         path: &str,
         body: &serde_json::Value,

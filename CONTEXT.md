@@ -511,7 +511,7 @@ contracts and unrelated work described by the desktop handoff above.
   advisories. Other dependency advisories and existing lint/build warnings are
   listed in the audit report for a separate dependency maintenance pass.
 
-### Current Session Handoff (2026-12-27)
+### Initial Stabilization Handoff (2026-12-27)
 
 - Branch remains `feat/rust-core`. Preserve the existing uncommitted GPUI/API
   files and all current Rust/WASM/frontend changes; do not commit or reset.
@@ -523,10 +523,10 @@ contracts and unrelated work described by the desktop handoff above.
   successfully from the repository root.
 - PWA precache includes the emitted hashed WASM file. Development and Nginx
   production asset requests returned HTTP 200 and `application/wasm`.
-- Audit report: `docs/rust-duty-stabilization-audit.md`. Remaining checks are an
+- At this initial pass, the audit report's remaining checks were an
   interactive browser click test for the startup retry and a sandboxed
   authenticated API payload capture; do not use or inspect `.env` credentials.
-- Dependency audit after targeted updates reports 34 advisories (3 low,
+- The initial dependency audit reported 34 advisories (3 low,
   16 moderate, 15 high, 0 critical). Broad dependency upgrades remain separate.
 - Docker main stack: `edp-frontend` maps host port 5173, `edp-backend` maps
   3000, and healthy `edp-postgres` maps 5432. The Vite proxy therefore reaches
@@ -537,4 +537,67 @@ contracts and unrelated work described by the desktop handoff above.
   server; `npm run build:wasm` refreshes it when Rust sources change.
 - Current dev page, backend root, and development WASM asset returned HTTP 200;
   WASM is served as `application/wasm`.
+
+### Initial Integration Testing And Production Stabilization (2026-12-27)
+
+- Baseline commit: `76b3a1a` (`feat: integrate shared Rust duty core and WASM`)
+  captured all work present before this integration milestone. Milestone results
+  and remaining limits are in `docs/edp-integration-testing-report.md`.
+- The first workspace run passed Rust fmt and workspace tests (24 tests; the
+  optional live backend contract test returned early because its URL variable
+  was unset),
+  Clippy, workspace check, wasm32 check,
+  Vitest (31 tests), frontend production build, and the root-context Docker
+  image build. ESLint exits 0 with 155 warnings.
+- Playwright verified the real startup retry by blocking the first WASM request,
+  seeing the failure view, clicking Retry, and observing a second WASM request
+  and a mounted React tree. It also verified the service worker caches WASM and
+  reloads the app shell offline without page errors.
+- The production Nginx image returned SPA fallback 200, hashed JavaScript with
+  immutable caching, service worker with `no-cache`, and WASM with HTTP 200 and
+  `application/wasm`. The runtime image contains Nginx only and no Rust toolchain.
+- Public classes and schedule API calls returned 200; unauthenticated
+  `/api/auth/me` returned 401. At that point, authenticated duty data and role
+  workflows remained untested. The local database follow-up below supersedes
+  that status with authenticated results.
+- The first stabilization pass moved Axios to 1.23.0, PostCSS to 8.5.35, and React
+  Router to 7.18.8 within their existing major ranges. `npm audit` now reports
+  26 advisories (3 low, 15 moderate, 8 high, 0 critical). At that pass,
+  `cargo-audit` was not installed and the Compose stack was not restarted; the
+  later local-database follow-up below records the Rust audit and backend-only
+  container recreation.
+
+### Authenticated Local Database Follow-up (2026-12-27)
+
+- This supersedes the authenticated/API/PWA/security blockers above. `.env`
+  host settings and the running Compose backend identify local database `edp`;
+  PostgreSQL was healthy. No schema change or account reset was made. Existing
+  admin and class accounts were used through official login routes.
+- The live `edp-api` test now passes admin and `gvcn`, `ban_can_su`, and `co_do`
+  login, `/api/auth/me`, and logout. Admin read classes, schedule, week 19, and
+  session 1510. Its five real violation rows total `-45` in Rust/WASM, matching
+  the backend aggregate.
+- Role checks confirmed GVCN/ban cán sự class-scoped reads, 403 for admin and
+  cross-role routes, and cờ đỏ `10A1` cannot read cờ đỏ session 1511 owned by
+  `10A2`. Browser UI login and session restore worked; all four role pages were
+  opened. Admin scoring preview rendered `-30` for a `-10` rule at quantity 3.
+- A temporary `QAR*`/`QAD*` local fixture passed offline session create and
+  violation add/update/delete retries, reload persistence, and backend/WASM
+  parity (`-30`). The temporary class/account/session records were removed and
+  the offline-duty setting was restored to `0`.
+- A second temporary current-week fixture exercised the cờ đỏ React duty page
+  while offline. The edit stayed local until reconnect, one sync returned 200,
+  reload showed quantity 2 and score `-20`, and the exact QA week/classes/account
+  were deleted afterward.
+- Two production PWA builds were served at one local origin. The service worker
+  and JS bundle updated, the unchanged WASM binary remained compatible and
+  precached, and offline reload worked after update. Retry remained PASS.
+- `cargo audit` scanned 731 locked crates with zero vulnerability advisories
+  and three unmaintained warnings: `basic-toml`, `paste`, and `ttf-parser`.
+  `npm audit` remains at 26 advisories (3 low, 15 moderate, 8 high, 0 critical).
+- Auth route logs now omit session IDs; `edp-api` no longer owns a nested Tokio
+  runtime, fixing the panic found by the live async test. Backend and frontend
+  Compose containers were rebuilt separately; PostgreSQL and its volume were
+  untouched. The current frontend is served on port 5173.
+- Milestone edits remain uncommitted after baseline `76b3a1a`.
 

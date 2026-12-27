@@ -19,6 +19,22 @@ cargo run -p edp-desktop-gpui
 
 Set `EDP_API_BASE_URL` when the API is not available at `http://127.0.0.1:3000/api`.
 
+The live API contract test returns early when `EDP_API_BASE_URL` is unset. To
+exercise authenticated local sessions as well, set the following variables for
+the test process only; the test logs out after each role:
+
+```powershell
+$env:EDP_API_BASE_URL = "http://127.0.0.1:3000/api"
+$env:EDP_API_TEST_ADMIN_USERNAME = "<local admin username>"
+$env:EDP_API_TEST_ADMIN_PASSWORD = "<local admin password>"
+$env:EDP_API_TEST_CLASS_NAME = "<local class name>"
+$env:EDP_API_TEST_CLASS_PASSWORD = "<local class-role password>"
+cargo test -p edp-api --test live_backend -- --nocapture
+```
+
+The class test checks `gvcn`, `ban_can_su`, and `co_do` with the same class
+account. Do not put these values in source or a committed environment file.
+
 On Windows, the desktop shell stores the session cookie with the Windows Credential Manager through the OS keyring. Other desktop platforms use a process-only session store until their native secure-storage adapters are added. The current desktop shell is an initial feature slice, not a distributable replacement for the web application.
 
 ## Mobile bindings

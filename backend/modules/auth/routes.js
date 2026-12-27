@@ -69,7 +69,7 @@ router.post("/login", (req, res) => {
                     return res.status(500).json({ error: saveErr.message });
                 }
 
-                console.log("[auth/login] success", { role, sessionId: req.sessionID })
+                console.log("[auth/login] success", { role })
                 res.json({
                     success: true,
                     role,
@@ -121,7 +121,7 @@ router.post("/admin/login", (req, res) => {
                     return res.status(500).json({ error: saveErr.message });
                 }
 
-                console.log("[auth/admin/login] success", { sessionId: req.sessionID })
+                console.log("[auth/admin/login] success", { role: "admin" })
                 res.json({
                     success: true,
                     role: "admin",
@@ -159,7 +159,7 @@ CURRENT USER
 */
 router.get("/me", (req, res) => {
 
-    console.log("[auth/me] check", { sessionId: req.sessionID, hasUser: !!req.session.user })
+    console.log("[auth/me] check", { hasUser: !!req.session.user })
 
     if (!req.session.user) {
         return res.status(401).json({ error: "Not logged" });
