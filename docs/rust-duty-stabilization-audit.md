@@ -94,7 +94,24 @@ useful additions.
   asset requests were checked over HTTP, but the failure-view retry button has
   not been click-tested in a real browser.
 
-## Application Layer Proposal
+## Application Layer Follow-up
+
+The subsequent milestone added `edp-application` for a Duty offline queue
+orchestration use case. It depends on `edp-core` and `edp-sync`; ports cover
+queue storage, gateway submission, and time. The coordinator persists state
+transitions around gateway calls and delegates transitions and retry delays to
+`edp-core`.
+
+No production Rust queue or gateway adapters have been added. The frontend
+IndexedDB engine and Node endpoints remain active. Future adapters must preserve
+operation IDs and idempotent REST behavior; the gateway maps backend/network
+errors to retryable or permanent failures. Authorization, week status,
+ownership, rule eligibility, and transactions remain server-side. See
+`docs/edp-application-architecture.md` and
+`docs/rust-backend-migration-plan.md` for current architecture and migration
+sequence.
+
+## Application Layer Proposal (historical)
 
 Do not add `edp-application` yet. `edp-core` currently exposes pure scoring and
 queue state operations; a new layer would only forward calls without owning a

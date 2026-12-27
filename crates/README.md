@@ -3,12 +3,15 @@
 The Rust workspace lives at the repository root and is added alongside the existing web frontend and Node backend.
 
 - `edp-core` contains platform-independent EDP domain types and queue transitions.
+- `edp-application` coordinates use cases through platform-neutral ports. Its first Duty slice coordinates persisted offline queue operations with a backend gateway; it does not own authorization or persistence implementations.
 - `edp-api` adapts the existing `/api` REST contract and accepts a session-cookie storage adapter.
 - `edp-sync` selects due operations while preserving per-session ordering.
 - `edp-mobile-ffi` is the UniFFI boundary for future Kotlin and Swift clients.
 - `apps/desktop-gpui` is the first native client. It supports the existing four login roles, session restore, first-login password/PIN updates, and the schedule view.
 
 The backend remains authoritative for account permissions, scoring, schedule state, and writes. Local queue state is not an authorization boundary.
+
+Dependency direction for the Duty use case is `edp-application -> edp-sync -> edp-core`, with `edp-application -> edp-core`. Adapters implement application ports; the application crate has no HTTP, database, browser, GPUI, runtime, or platform dependency. The current browser IndexedDB sync engine remains active until a concrete Rust queue and gateway adapter is introduced.
 
 ## Windows development
 

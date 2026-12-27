@@ -599,5 +599,36 @@ contracts and unrelated work described by the desktop handoff above.
   runtime, fixing the panic found by the live async test. Backend and frontend
   Compose containers were rebuilt separately; PostgreSQL and its volume were
   untouched. The current frontend is served on port 5173.
-- Milestone edits remain uncommitted after baseline `76b3a1a`.
+- At the time of this report, milestone edits were uncommitted after baseline
+  `76b3a1a`; the current repository state is recorded below.
+
+### Shared Rust Application Layer Milestone (2026-12-27)
+
+Repository audit found branch `feat/rust-core`, `HEAD` `66ec91c` (`test:
+complete local EDP integration verification`), and a clean worktree. The
+integration follow-up is committed after baseline `76b3a1a`; older handoff and
+report statements that called it uncommitted describe an earlier snapshot.
+
+`edp-application` depends on `edp-core` and `edp-sync`. It owns the Duty queue
+orchestration use case and ports for queue storage, gateway submission, and
+time. It persists `syncing` before calling the gateway and records success,
+retryable failure, or permanent failure using `edp-core` state transitions.
+The coordinator reloads the queue after each batch, so successful earlier work
+can unlock later work in the same session; a delayed retry blocks later
+operations for that session. Store errors stop the run. The application layer
+does not infer authorization from client-supplied owner data.
+
+The coordinator is covered with fake ports. Rust clients can depend on the
+crate, but production Rust queue and Duty gateway adapters do not exist yet.
+The active frontend IndexedDB sync engine and Node offline routes remain in
+service; no REST contract or PostgreSQL schema changed. WASM and UniFFI continue
+to expose existing core functions directly because this use case requires
+platform adapters.
+
+See `docs/edp-application-architecture.md` for dependency diagrams and
+`docs/rust-backend-migration-plan.md` for the module inventory and migration
+sequence. Admin day/week screens exist in source but are not routed from
+`frontend/src/App.tsx`; no route restoration or deletion was made. The current
+frontend audit reports 26 advisories, including eight high. Three high package
+paths remain in `npm audit --omit=dev`; no dependency update was applied.
 

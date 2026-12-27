@@ -1144,6 +1144,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "edp-application"
+version = "0.1.0"
+dependencies = [
+ "edp-core",
+ "edp-sync",
+ "serde_json",
+ "thiserror",
+ "uuid",
+]
+
+[[package]]
 name = "edp-core"
 version = "0.1.0"
 dependencies = [
