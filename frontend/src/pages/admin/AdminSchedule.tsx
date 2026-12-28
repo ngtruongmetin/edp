@@ -129,6 +129,9 @@ export default function AdminSchedule() {
   const [savingAssignments, setSavingAssignments] = useState(false)
   const [assignmentConflict, setAssignmentConflict] = useState(false)
   const [showCreateModal, setShowCreateModal] = useState(false)
+  const [showDeletePasswordModal, setShowDeletePasswordModal] = useState(false)
+  const [deletePassword, setDeletePassword] = useState("")
+  const [deletingWeek, setDeletingWeek] = useState(false)
   const [weekForm, setWeekForm] = useState<WeekForm>(emptyWeekForm())
 
   const sortedMonths = useMemo(
@@ -372,8 +375,36 @@ export default function AdminSchedule() {
       await reloadWeeks()
       toast.success("Đã xóa tuần")
     } catch (err: any) {
+      if (err?.response?.data?.code === "WEEK_HAS_SESSIONS") {
+        setDeletePassword("")
+        setShowDeletePasswordModal(true)
+        return
+      }
       console.error(err)
       toast.error(err?.response?.data?.error || "Không xóa được tuần")
+    }
+  }
+
+  async function confirmDeleteWeek() {
+    if (!weekId || !deletePassword) {
+      toast.error("Vui lòng nhập mật khẩu quản trị")
+      return
+    }
+    try {
+      setDeletingWeek(true)
+      await api.delete(`/schedule/week/${weekId}`, { data: { admin_password: deletePassword } })
+      setShowDeletePasswordModal(false)
+      setDeletePassword("")
+      await reloadWeeks()
+      toast.success("Đã xóa tuần và các phiếu trực")
+    } catch (err: any) {
+      if (err?.response?.data?.error === "Invalid password") {
+        toast.error("Mật khẩu quản trị không đúng")
+      } else {
+        toast.error(err?.response?.data?.error || "Không xóa được tuần")
+      }
+    } finally {
+      setDeletingWeek(false)
     }
   }
 
@@ -815,6 +846,50 @@ export default function AdminSchedule() {
               className="min-h-11 rounded-[18px] bg-[#2e77df] px-4 text-sm font-semibold text-white shadow-[0_12px_24px_rgba(46,119,223,0.22)] transition duration-200 active:scale-[0.98] disabled:opacity-60"
             >
               {savingWeek ? "Đang lưu..." : "Lưu"}
+            </button>
+          </div>
+        </ModalShell>
+      )}
+      {showDeletePasswordModal && (
+        <ModalShell
+          className="max-w-md border-white/70 bg-white/95 p-6"
+          onClose={deletingWeek ? undefined : () => setShowDeletePasswordModal(false)}
+        >
+          <h2 className="text-xl font-semibold text-slate-900">Xác nhận xóa tuần</h2>
+          <p className="mt-3 text-sm text-slate-600">
+            Tuần này đã có phiếu trực. Nhập mật khẩu quản trị để xóa tuần cùng toàn bộ phiếu và dữ liệu liên quan.
+          </p>
+          <label className="mt-5 block text-sm font-medium text-slate-700" htmlFor="delete-week-admin-password">
+            Mật khẩu quản trị
+          </label>
+          <input
+            id="delete-week-admin-password"
+            type="password"
+            autoComplete="current-password"
+            autoFocus
+            value={deletePassword}
+            onChange={(event) => setDeletePassword(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !deletingWeek) void confirmDeleteWeek()
+            }}
+            className="mt-2 min-h-11 w-full rounded-xl border border-slate-200 px-3 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-100"
+          />
+          <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              onClick={() => setShowDeletePasswordModal(false)}
+              disabled={deletingWeek}
+              className="min-h-10 rounded-xl border border-slate-200 px-4 text-sm font-semibold text-slate-700 disabled:opacity-60"
+            >
+              Hủy
+            </button>
+            <button
+              type="button"
+              onClick={() => void confirmDeleteWeek()}
+              disabled={deletingWeek || !deletePassword}
+              className="min-h-10 rounded-xl bg-rose-600 px-4 text-sm font-semibold text-white disabled:opacity-60"
+            >
+              {deletingWeek ? "Đang xóa..." : "Xác nhận xóa"}
             </button>
           </div>
         </ModalShell>

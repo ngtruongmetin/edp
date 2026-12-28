@@ -78,6 +78,22 @@ async function main() {
   await admin("POST", "/api/schedule/update-week", { ...updateWeek, start_datetime: `${yesterday} 01:00:00` }, 409)
   await admin("POST", "/api/schedule/update-week", updateWeek)
   await admin("DELETE", `/api/schedule/week/${week}`, undefined, 409)
+  const deletionWeek = (await pool.query(
+    `INSERT INTO schedule_weeks(month_id,week_number,start_date,end_date,status) VALUES($1,$2,$3,$4,'not_summarized') RETURNING id`,
+    [month.id, Number(suffix) + 2, tomorrow, dateOffset(today, 7)],
+  )).rows[0].id
+  fixture.weekIds.push(deletionWeek)
+  const deletionSession = (await pool.query(
+    `INSERT INTO duty_sessions(week_id,date,red_class,duty_class,status,created_at) VALUES($1,$2,$3,$4,'draft',$5) RETURNING id`,
+    [deletionWeek, tomorrow, a, b, time.now()],
+  )).rows[0].id
+  const passwordRequired = await admin("DELETE", `/api/schedule/week/${deletionWeek}`, undefined, 409)
+  assert.equal(passwordRequired.code, "WEEK_HAS_SESSIONS")
+  await admin("DELETE", `/api/schedule/week/${deletionWeek}`, { admin_password: "wrong-password" }, 403)
+  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM schedule_weeks WHERE id=$1`, [deletionWeek])).rows[0].count, 1)
+  await admin("DELETE", `/api/schedule/week/${deletionWeek}`, { admin_password: "qa-handover-password" })
+  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM schedule_weeks WHERE id=$1`, [deletionWeek])).rows[0].count, 0)
+  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM duty_sessions WHERE id=$1`, [deletionSession])).rows[0].count, 0)
   await admin("POST", "/api/schedule/save", { week_id: week, assignments: [null] }, 400)
   await admin("POST", "/api/schedule/save", { week_id: week, assignments: [{ red_class: a }] }, 400)
   const classId = (await pool.query(`SELECT id FROM classes WHERE name=$1`, [c])).rows[0].id

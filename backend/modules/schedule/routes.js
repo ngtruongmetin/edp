@@ -1,10 +1,14 @@
 const express = require("express")
+const bcrypt = require("bcrypt")
+const fs = require("fs")
+const path = require("path")
 const db = require("../../db")
 const { all, get, run, withTransaction, mapDatabaseError } = require("../../utils/dbp")
 
 const requireLogin = require("../../middleware/requireLogin")
 const requireRole = require("../../middleware/requireRole")
 const SystemSettingService = require("../system-settings/service")
+const { DUTY_EVIDENCE_DIRECTORY, DUTY_SIGNATURE_DIRECTORY } = require("../duty/dutyFiles")
 
 const time = require("../../utils/time")
 const {
@@ -624,25 +628,84 @@ requireLogin,
 requireRole(["admin"]),
 (req,res)=>{
 
-  const id = req.params.id
+  const id = Number(req.params.id)
+  const adminPassword = String(req.body?.admin_password || "")
+  if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: "Invalid week" })
 
   ;(async () => {
     try {
       const out = await withTransaction(async () => {
-        await get(`SELECT id FROM schedule_weeks WHERE id=? FOR UPDATE`, [id])
+        const week = await get(`SELECT id FROM schedule_weeks WHERE id=? FOR UPDATE`, [id])
+        if (!week) {
+          const error = new Error("Week not found")
+          error.status = 404
+          throw error
+        }
         await assertWeekUnlocked(id)
-        const history = await get(`SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM duty_sessions WHERE week_id=?) OR EXISTS (SELECT 1 FROM schedule_assignment_versions WHERE week_id=?)`, [id, id])
+        const hasSessions = await get(`SELECT 1 AS found FROM duty_sessions WHERE week_id=? LIMIT 1`, [id])
+        if (hasSessions && !adminPassword) {
+          const error = new Error("Week has duty sessions")
+          error.status = 409
+          error.code = "WEEK_HAS_SESSIONS"
+          throw error
+        }
+        if (hasSessions) {
+          const username = req.session.user?.username
+          const admin = username ? await get(`SELECT password FROM admins WHERE username=? LIMIT 1`, [username]) : null
+          if (!admin) {
+            const error = new Error("Not authenticated")
+            error.status = 401
+            throw error
+          }
+          if (!(await bcrypt.compare(adminPassword, String(admin.password || "")))) {
+            const error = new Error("Invalid password")
+            error.status = 403
+            throw error
+          }
+        }
+        const history = await get(`SELECT 1 AS found FROM schedule_assignment_versions WHERE week_id=? LIMIT 1`, [id])
         if (history) {
           const error = new Error("Không thể xóa tuần đã có phiếu hoặc lịch sử phân công.")
           error.status = 409
           throw error
         }
-        return run("DELETE FROM schedule_weeks WHERE id=?", [id])
+        const files = await all(
+          `SELECT image.file_path, 'evidence' AS file_type
+           FROM duty_evidence_images image
+           JOIN duty_sessions session ON session.id = image.session_id
+           WHERE session.week_id = ?
+           UNION ALL
+           SELECT signature.photo_path AS file_path, 'signature' AS file_type
+           FROM duty_signatures signature
+           JOIN duty_sessions session ON session.id = signature.session_id
+           WHERE session.week_id = ? AND signature.photo_path IS NOT NULL`,
+          [id, id],
+        )
+        await run(
+          `DELETE FROM absence_exemption_logs
+           WHERE duty_session_id IN (SELECT id FROM duty_sessions WHERE week_id=?)
+              OR duty_violation_id IN (
+                SELECT violation.id FROM duty_violations violation
+                JOIN duty_sessions session ON session.id = violation.session_id
+                WHERE session.week_id=?
+              )`,
+          [id, id],
+        )
+        const deleted = await run("DELETE FROM schedule_weeks WHERE id=?", [id])
+        return { changes: deleted.changes, files }
       })
+      for (const file of out.files) {
+        const directory = file.file_type === "signature" ? DUTY_SIGNATURE_DIRECTORY : DUTY_EVIDENCE_DIRECTORY
+        try {
+          await fs.promises.rm(path.join(directory, path.basename(String(file.file_path))), { force: true })
+        } catch (error) {
+          console.error("[schedule/delete-week] failed to remove duty file", error)
+        }
+      }
       res.json({ success: true, deleted: out.changes })
     } catch (err) {
       const out = mapDatabaseError(err, err.message)
-      res.status(out.status).json({ error: out.error })
+      res.status(out.status).json({ error: out.error, ...(err.code === "WEEK_HAS_SESSIONS" ? { code: err.code } : {}) })
     }
   })()
 
