@@ -109,9 +109,21 @@ async function main() {
   ], "Missing sessions should use the newest schedule version even when it starts tomorrow")
   await owner("GET", `/api/duty/co_do/week/${repairWeek}`)
   assert.equal((await pool.query(`SELECT count(*)::int AS count FROM duty_sessions WHERE week_id=$1 AND date=$2`, [repairWeek, today])).rows[0].count, 3, "Repair stays idempotent")
+  const promoted = await admin("POST", "/api/schedule/save", {
+    week_id: repairWeek,
+    assignments: [{ red_class: c, duty_class: b }, { red_class: a, duty_class: f }, { red_class: d, duty_class: e }],
+    expected_assignments: [{ red_class: c, duty_class: b }, { red_class: a, duty_class: f }, { red_class: d, duty_class: e }],
+  })
+  assert.equal(promoted.effective_date, today, "A pending next-day schedule should become effective today")
+  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM schedule_assignment_versions WHERE week_id=$1 AND effective_date>$2`, [repairWeek, today])).rows[0].count, 0)
+  await admin("POST", "/api/schedule/save", {
+    week_id: repairWeek,
+    assignments: [{ red_class: a, duty_class: b }, { red_class: c, duty_class: b }, { red_class: d, duty_class: e }],
+    expected_assignments: [{ red_class: c, duty_class: b }, { red_class: a, duty_class: f }, { red_class: d, duty_class: e }],
+  }, 409)
   const next = [{ red_class: c, duty_class: b }, { red_class: a, duty_class: f }, { red_class: d, duty_class: e }]
   const saved = await admin("POST", "/api/schedule/save", { week_id: week, assignments: next })
-  assert.equal(saved.effective_date, tomorrow)
+  assert.equal(saved.effective_date, today)
   const updateWeek = { week_id: week, start_date: yesterday, end_date: dateOffset(today, 3), month_id: month.id, week_number: Number(suffix) }
   await admin("POST", "/api/schedule/update-week", { ...updateWeek, start_date: today }, 409)
   await admin("POST", "/api/schedule/update-week", { ...updateWeek, start_datetime: `${yesterday} 01:00:00` }, 409)
@@ -140,18 +152,19 @@ async function main() {
   assert.equal((await pool.query(`SELECT count(*)::int AS count FROM classes WHERE id=$1`, [classId])).rows[0].count, 1)
   await admin("POST", "/api/schedule/save", { week_id: week, assignments: next, expected_assignments: [{ red_class: a, duty_class: b }, { red_class: d, duty_class: e }] }, 409)
   const oldAssignments = await pool.query(`SELECT * FROM schedule_assignments_for_date($1,$2) ORDER BY red_class`, [week, today])
-  assert(oldAssignments.rows.some((row) => row.red_class === a && row.duty_class === b))
+  assert(oldAssignments.rows.some((row) => row.red_class === a && row.duty_class === f))
+  assert(oldAssignments.rows.some((row) => row.red_class === c && row.duty_class === b))
   const newAssignments = await pool.query(`SELECT * FROM schedule_assignments_for_date($1,$2) ORDER BY red_class`, [week, tomorrow])
   assert(newAssignments.rows.some((row) => row.red_class === c && row.duty_class === b))
   assert(newAssignments.rows.some((row) => row.red_class === a && row.duty_class === f))
   const alternate = [{ red_class: outsider, duty_class: b }, { red_class: a, duty_class: f }, { red_class: d, duty_class: e }]
-  assert.equal((await admin("POST", "/api/schedule/save", { week_id: week, assignments: alternate })).effective_date, tomorrow)
+  assert.equal((await admin("POST", "/api/schedule/save", { week_id: week, assignments: alternate })).effective_date, today)
   assert((await pool.query(`SELECT * FROM schedule_assignments_for_date($1,$2)`, [week, tomorrow])).rows.some((row) => row.red_class === outsider && row.duty_class === b))
-  assert.equal((await admin("POST", "/api/schedule/save", { week_id: week, assignments: next })).effective_date, tomorrow)
+  assert.equal((await admin("POST", "/api/schedule/save", { week_id: week, assignments: next })).effective_date, today)
   const noChange = await admin("POST", "/api/schedule/save", { week_id: week, assignments: next })
   assert.equal(noChange.effective_date, null)
   await pool.query(`UPDATE classes SET is_active=0 WHERE name=$1`, [e])
-  assert.equal((await admin("POST", "/api/schedule/save", { week_id: week, assignments: alternate })).effective_date, tomorrow)
+  assert.equal((await admin("POST", "/api/schedule/save", { week_id: week, assignments: alternate })).effective_date, today)
   await admin("POST", "/api/schedule/save", { week_id: week, assignments: [{ red_class: a, duty_class: e }] }, 400)
   await pool.query(`UPDATE classes SET is_active=1 WHERE name=$1`, [e])
   await admin("POST", "/api/schedule/save", { week_id: week, assignments: next })
@@ -181,7 +194,7 @@ async function main() {
   assert(history.length >= 7)
   assert(history.some((entry) => entry.previous_assignments.some((row) => row.red_class === outsider && row.duty_class === b)))
   const publicSchedule = await admin("GET", "/api/schedule/all")
-  assert.equal(publicSchedule.weeks.find((item) => item.id === week).assignment_versions[0].effective_date, tomorrow)
+  assert.equal(publicSchedule.weeks.find((item) => item.id === week).assignments.some((item) => item.red_class === a && item.duty_class === f), true)
   assert(publicSchedule.weeks.find((item) => item.id === week).initial_assignments.some((row) => row.red_class === a && row.duty_class === b))
   await replacement("GET", `/api/duty/my/session/${oldSession}`, undefined, 404)
   assert(!(await replacement("GET", `/api/duty/sessions?red_class=${a}`)).some((row) => row.id === oldSession), "Future replacement cannot read old sessions before effective day")

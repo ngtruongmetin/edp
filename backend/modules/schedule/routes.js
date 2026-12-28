@@ -737,8 +737,7 @@ requireRole(["admin"]),
         if (week.status === WEEK_STATUSES.SUMMARIZED) fail("Tuần đã khóa.", 403)
         await assertWeekUnlocked(week_id)
         const today = time.today()
-        const tomorrow = new Date(Date.parse(`${today}T00:00:00Z`) + 86400000).toISOString().slice(0, 10)
-        const effectiveDate = today < week.start_date ? week.start_date : tomorrow
+        const effectiveDate = today < week.start_date ? week.start_date : today
         if (effectiveDate > week.end_date) fail("Không còn ngày trong tuần để áp dụng phân công mới.", 409)
         if (assignments.some((a) => !a || typeof a.red_class !== "string" || !a.red_class.trim() || typeof a.duty_class !== "string")) fail("Dữ liệu phân công không hợp lệ.")
         const normalized = assignments.map((a) => ({ red_class: a.red_class.trim(), duty_class: a.duty_class.trim() })).filter((a) => a.duty_class)
@@ -750,16 +749,22 @@ requireRole(["admin"]),
         const classes = await all(`SELECT name, is_active FROM classes ORDER BY id FOR SHARE`)
         const activeNames = new Set(classes.filter((c) => Number(c.is_active) === 1).map((c) => c.name))
         const existing = await all(`SELECT red_class, duty_class FROM schedule_assignments_for_date(?, ?)`, [week_id, effectiveDate])
+        const latestAssignments = await all(`SELECT red_class, duty_class FROM schedule_assignments_for_date(?, ?)`, [week_id, week.end_date])
         const keys = (items) => items.map((a) => JSON.stringify([a.red_class, a.duty_class])).sort()
         const existingKeys = new Set(keys(existing))
         if (normalized.some((a) => (!activeNames.has(a.red_class) || !activeNames.has(a.duty_class)) && !existingKeys.has(JSON.stringify([a.red_class, a.duty_class])))) fail("Phân công mới chứa lớp không tồn tại hoặc đã ngừng hoạt động.")
         if (expected_assignments !== undefined) {
           if (!Array.isArray(expected_assignments) || expected_assignments.some((item) => !item || typeof item.red_class !== "string" || typeof item.duty_class !== "string")) fail("Dữ liệu phân công ban đầu không hợp lệ.")
-          if (JSON.stringify(keys(existing)) !== JSON.stringify(keys(expected_assignments))) fail("Lịch đã được thay đổi bởi người khác. Hãy tải lại tuần trước khi lưu.", 409)
+          if (JSON.stringify(keys(latestAssignments)) !== JSON.stringify(keys(expected_assignments))) fail("Lịch đã được thay đổi bởi người khác. Hãy tải lại tuần trước khi lưu.", 409)
         }
-        if (JSON.stringify(keys(existing)) === JSON.stringify(keys(normalized))) return null
-        const futureSession = await get(`SELECT id FROM duty_sessions WHERE week_id=? AND date>=? LIMIT 1`, [week_id, effectiveDate])
-        if (futureSession) fail("Đã có phiếu từ ngày áp dụng; không thể đổi lịch tự động. Hãy liên hệ quản trị viên.", 409)
+        const pendingVersions = await get(`SELECT 1 AS found FROM schedule_assignment_versions WHERE week_id=? AND effective_date>? LIMIT 1`, [week_id, effectiveDate])
+        if (JSON.stringify(keys(existing)) === JSON.stringify(keys(normalized)) && !pendingVersions) return null
+        const sessions = await all(`SELECT red_class, duty_class FROM duty_sessions WHERE week_id=? AND date>=?`, [week_id, effectiveDate])
+        const dutyByRedClass = new Map(normalized.map((assignment) => [assignment.red_class, assignment.duty_class]))
+        if (sessions.some((session) => dutyByRedClass.get(session.red_class) !== session.duty_class)) {
+          fail("Đã có phiếu từ ngày áp dụng không khớp với phân công mới; không thể đổi lịch tự động.", 409)
+        }
+        await run(`UPDATE schedule_assignment_versions SET effective_date=? WHERE week_id=? AND effective_date>?`, [effectiveDate, week_id, effectiveDate])
         await run(`INSERT INTO schedule_assignment_versions (week_id, effective_date, assignments, previous_assignments, actor, created_at) VALUES (?, ?, ?::jsonb, ?::jsonb, ?, ?)`,
           [week_id, effectiveDate, JSON.stringify(normalized), JSON.stringify(existing), req.session.user?.username || "admin", time.now()])
         return effectiveDate
