@@ -3,7 +3,9 @@ import { useAuth } from "../../auth/AuthContext"
 import { getDutyRepository, type OfflineDutyRepository } from "./repository"
 import { api } from "../../api/api"
 import { DutySyncEngine } from "./syncEngine"
+import { dutyStorage } from "./storage"
 import type { DutyOfflineReadiness, DutySyncStatus } from "./types"
+import { classifyDutyFailure } from "./queueDisposition"
 
 type DutyOfflineContextValue = {
   repository: OfflineDutyRepository
@@ -12,6 +14,7 @@ type DutyOfflineContextValue = {
   offlineEnabled: boolean
   syncNow: () => Promise<void>
   retryFailed: () => Promise<void>
+  discardQuarantinedQueue: () => Promise<void>
 }
 
 const DutyOfflineContext = createContext<DutyOfflineContextValue | null>(null)
@@ -100,9 +103,28 @@ export function DutyOfflineProvider({ children }: { children: ReactNode }) {
           if (active) setReadiness({ ready: true, syncing: false, syncedAt: snapshot.generated_at })
         } catch (error) {
           console.error("Không thể đồng bộ dữ liệu ngoại tuyến", error)
+          const failure = classifyDutyFailure(error)
           if (active) {
+            if (failure.disposition === "quarantined") {
+              const queued = await dutyStorage.listOperations(ownerClass, true)
+              await repository.quarantineOperations(queued, failure.failureClass, failure.message)
+            }
             const fallback = await repository.getOfflineReadiness()
-            setReadiness({ ...fallback, syncing: false, error: "Không thể đồng bộ dữ liệu ngoại tuyến." })
+            setReadiness({
+              ...fallback,
+              syncing: false,
+              error: failure.message,
+              stale: failure.disposition === "quarantined",
+              maintenance: failure.failureClass === "maintenance_mode",
+            })
+            setStatus((current) => ({
+              ...current,
+              isOnline: navigator.onLine,
+              phase: failure.failureClass === "maintenance_mode" ? "maintenance" : failure.disposition === "quarantined" ? "stale" : "error",
+              lastError: failure.message,
+              failureClass: failure.failureClass,
+              failureDisposition: failure.disposition,
+            }))
           }
         }
       })().finally(() => {
@@ -129,7 +151,15 @@ export function DutyOfflineProvider({ children }: { children: ReactNode }) {
   }, [offlineEnabled, ownerClass, repository])
 
   return (
-    <DutyOfflineContext.Provider value={{ repository, status, readiness: offlineEnabled ? readiness : { ready: false, syncing: false }, offlineEnabled, syncNow: () => offlineEnabled ? engine?.sync() ?? Promise.resolve() : Promise.resolve(), retryFailed: () => offlineEnabled ? engine?.retryFailed() ?? Promise.resolve() : Promise.resolve() }}>
+    <DutyOfflineContext.Provider value={{
+      repository,
+      status,
+      readiness: offlineEnabled ? readiness : { ready: false, syncing: false },
+      offlineEnabled,
+      syncNow: () => offlineEnabled ? engine?.sync() ?? Promise.resolve() : Promise.resolve(),
+      retryFailed: () => offlineEnabled ? engine?.retryFailed() ?? Promise.resolve() : Promise.resolve(),
+      discardQuarantinedQueue: () => offlineEnabled ? engine?.discardQuarantinedQueue() ?? Promise.resolve() : Promise.resolve(),
+    }}>
       {children}
     </DutyOfflineContext.Provider>
   )

@@ -1,6 +1,9 @@
 const db = require("../db")
+const { pool } = require("../config/database")
 const time = require("./time")
 const { syncAllWeekStatuses } = require("./weekState")
+const { ensureDailySessionsForDate } = require("../modules/duty/materializer")
+const { isSchoolYearReadyForWrites } = require("./schoolYearStartupGate")
 
 function isSunday(dateStr) {
   const dt = new Date(String(dateStr) + "T00:00:00")
@@ -33,50 +36,6 @@ function isWeekClosed(weekId, cb) {
   )
 }
 
-function ensureDailySessionsForDate({ weekId, date }, cb) {
-  if (!weekId || !date) return cb(null, { created: 0 })
-
-  const now = time.now()
-  db.serialize(() => {
-    db.run("BEGIN", (err) => {
-      if (err) return cb(err)
-      db.run(
-        `
-          INSERT INTO duty_sessions(week_id,date,red_class,duty_class,status,created_at)
-          SELECT
-            ? as week_id,
-            ? as date,
-            a.red_class,
-            a.duty_class,
-            'draft' as status,
-            ? as created_at
-          FROM schedule_assignments_for_date(?, ?) a
-          WHERE NOT EXISTS (
-              SELECT 1
-              FROM duty_sessions s
-              WHERE s.week_id=?
-                AND s.date=?
-                AND s.red_class=a.red_class
-            )
-          ON CONFLICT (week_id, date, red_class) DO NOTHING
-        `,
-        [weekId, date, now, weekId, date, weekId, date],
-        function (err2) {
-          if (err2) {
-            db.run("ROLLBACK", () => cb(err2))
-            return
-          }
-          const created = this.changes || 0
-          db.run("COMMIT", (err3) => {
-            if (err3) return cb(err3)
-            cb(null, { created })
-          })
-        },
-      )
-    })
-  })
-}
-
 function msUntilNextMidnightLocal() {
   const now = new Date()
   const next = new Date(now)
@@ -107,7 +66,12 @@ function runMidnightJob() {
   })
 }
 
-function startDutyAutoCreateScheduler({ repairOnStart = true } = {}) {
+async function startDutyAutoCreateScheduler({ repairOnStart = true } = {}) {
+  const lifecycle = await pool.query("SELECT state, maintenance FROM school_year_lifecycle WHERE singleton_id = 1")
+  if (!isSchoolYearReadyForWrites(lifecycle.rows[0])) {
+    console.log("[dutyAutoCreate] scheduler not armed while school-year lifecycle is unavailable")
+    return false
+  }
   // Repair in case server was down at 00:00. This is idempotent and only fills missing rows.
   if (repairOnStart) {
     try {
@@ -131,6 +95,7 @@ function startDutyAutoCreateScheduler({ repairOnStart = true } = {}) {
   }, 60 * 1000)
 
   console.log(`[dutyAutoCreate] scheduler armed (next run in ${Math.round(delay / 1000)}s)`)
+  return true
 }
 
 module.exports = { startDutyAutoCreateScheduler }

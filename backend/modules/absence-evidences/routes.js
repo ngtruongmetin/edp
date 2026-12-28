@@ -4,6 +4,13 @@ const path = require("path")
 const crypto = require("crypto")
 
 const { pool } = require("../../config/database")
+const { configuredRoots, inspectFile, registerInspectedFile } = require("../school-year-lifecycle/fileRegistry")
+const { sendFileWithDownloadLease } = require("../school-year-lifecycle/downloadReaderLease")
+const {
+  beginFencedTransaction,
+  currentGenerationEnvelope,
+  generationFenceRequestContext,
+} = require("../../utils/schoolYearGenerationFence")
 const requireLogin = require("../../middleware/requireLogin")
 const requireRole = require("../../middleware/requireRole")
 const {
@@ -12,7 +19,9 @@ const {
 } = require("../../utils/absenceEvidenceScoring")
 
 const router = express.Router()
+router.use(generationFenceRequestContext)
 const UPLOAD_DIRECTORY = path.join(__dirname, "..", "..", "assets", "absence-evidences")
+const FILE_ROOTS = configuredRoots()
 const MAX_FILES = 5
 const MAX_FILE_BYTES = 8 * 1024 * 1024
 const AUTHORIZED_ABSENCE_RULE_CODE = "AUTHORIZED_ABSENCE"
@@ -283,7 +292,7 @@ router.get(
 
       res.type(file.mime_type)
       res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(file.file_name)}`)
-      res.sendFile(diskPath)
+      await sendFileWithDownloadLease(pool, res, diskPath)
     } catch (error) {
       console.error("[absence-evidences/file]", error)
       res.status(500).json({ error: "Không thể tải tệp minh chứng." })
@@ -374,11 +383,12 @@ router.post(
       const endDate = absenceDates[absenceDates.length - 1]
 
       savedFiles = saveFiles(files)
+      const inspectedFiles = await Promise.all(savedFiles.map((file) => inspectFile(FILE_ROOTS, "assets", path.join(UPLOAD_DIRECTORY, file.fileUrl))))
       const now = new Date().toISOString()
       const client = await pool.connect()
       let evidenceId
       try {
-        await client.query("BEGIN")
+        await beginFencedTransaction(client, currentGenerationEnvelope())
         const insertEvidence = await client.query(
           `
             INSERT INTO absence_evidences
@@ -390,14 +400,16 @@ router.post(
         )
         evidenceId = insertEvidence.rows[0].id
         for (const file of savedFiles) {
-          await client.query(
+          const insertedFile = await client.query(
             `
-              INSERT INTO absence_evidence_files
+            INSERT INTO absence_evidence_files
               (evidence_id, file_url, file_name, mime_type, sort_order)
               VALUES ($1, $2, $3, $4, $5)
+              RETURNING id
             `,
             [evidenceId, file.fileUrl, file.fileName, file.mimeType, file.sortOrder],
           )
+          await registerInspectedFile(client, inspectedFiles[file.sortOrder], { kind: "absence_evidence_file", id: insertedFile.rows[0].id }, currentGenerationEnvelope())
         }
         await client.query("COMMIT")
       } catch (error) {
@@ -432,9 +444,8 @@ router.delete(
       if (!currentClass) return res.status(403).json({ error: "Không xác định được lớp hiện tại." })
 
       const client = await pool.connect()
-      let files = []
       try {
-        await client.query("BEGIN")
+        await beginFencedTransaction(client, currentGenerationEnvelope())
         const evidenceResult = await client.query(
           `
             SELECT id, status
@@ -456,11 +467,6 @@ router.delete(
           throw error
         }
 
-        const fileResult = await client.query(
-          `SELECT file_url FROM absence_evidence_files WHERE evidence_id = $1`,
-          [id],
-        )
-        files = fileResult.rows.map((file) => ({ fileUrl: file.file_url }))
         await client.query(`DELETE FROM absence_evidences WHERE id = $1`, [id])
         await client.query("COMMIT")
       } catch (error) {
@@ -470,7 +476,6 @@ router.delete(
         client.release()
       }
 
-      removeSavedFiles(files)
       res.json({ success: true })
     } catch (error) {
       console.error("[absence-evidences/delete]", error)
@@ -490,14 +495,13 @@ router.delete(
     }
 
     let evidence
-    let files = []
     let scoreAdjustment = 0
 
     try {
       const client = await pool.connect()
       let committed = false
       try {
-        await client.query("BEGIN")
+        await beginFencedTransaction(client, currentGenerationEnvelope())
         const evidenceResult = await client.query(
           `
             SELECT evidence.*, classes.name AS class_name
@@ -527,12 +531,6 @@ router.delete(
         )
         scoreAdjustment = Number(exemptionResult.rows[0]?.score_adjustment || 0)
 
-        const fileResult = await client.query(
-          `SELECT file_url FROM absence_evidence_files WHERE evidence_id = $1`,
-          [id],
-        )
-        files = fileResult.rows.map((file) => ({ fileUrl: file.file_url }))
-
         await client.query(`DELETE FROM absence_exemption_logs WHERE evidence_id = $1`, [id])
         await client.query(`DELETE FROM absence_evidences WHERE id = $1`, [id])
         if (scoreAdjustment) {
@@ -552,7 +550,6 @@ router.delete(
         client.release()
       }
 
-      removeSavedFiles(files)
       res.json({ success: true, recalculated: Boolean(scoreAdjustment) })
     } catch (error) {
       console.error("[absence-evidences/admin/delete]", error)
@@ -654,7 +651,7 @@ router.post(
       const client = await pool.connect()
       let ticketId
       try {
-        await client.query("BEGIN")
+        await beginFencedTransaction(client, currentGenerationEnvelope())
         const evidenceResult = await client.query(
           `
             SELECT evidence.*, classes.name AS class_name
@@ -761,7 +758,7 @@ router.post(
     try {
       const client = await pool.connect()
       try {
-        await client.query("BEGIN")
+        await beginFencedTransaction(client, currentGenerationEnvelope())
         const evidenceResult = await client.query(
           `
             SELECT evidence.*, classes.name AS class_name

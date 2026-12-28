@@ -74,6 +74,8 @@ app.use(
   }),
 )
 
+app.use("/api/school-year-lifecycle", require("./modules/school-year-lifecycle/routes").createLifecycleRouter({ pool }))
+
 app.use("/api/auth", require("./modules/auth/routes"))
 app.use("/api/account", require("./modules/account/routes"))
 app.use("/api/passkeys", require("./modules/passkeys/routes"))
@@ -97,7 +99,7 @@ const PORT = Number(process.env.PORT) || 3000
 
 async function start() {
   await initDb()
-  startDutyAutoCreateScheduler({ repairOnStart: true })
+  await startDutyAutoCreateScheduler({ repairOnStart: true })
 
   app.listen(PORT, () => {
     console.log("EDP running")

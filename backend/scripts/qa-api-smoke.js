@@ -1,5 +1,7 @@
 const { spawn } = require("child_process")
 const path = require("path")
+const { pool } = require("../config/database")
+const { getActiveGenerationHeaders } = require("./qaGenerationEnvelope")
 
 const PORT = Number(process.env.QA_PORT || 3010)
 const BASE = process.env.QA_BASE_URL || `http://127.0.0.1:${PORT}`
@@ -9,6 +11,7 @@ const DEFAULT_PIN = process.env.CLASS_DEFAULT_PIN || "032026"
 
 const results = []
 let cookie = ""
+let generationHeaders = {}
 let server = null
 
 function sleep(ms) {
@@ -59,6 +62,7 @@ async function request(method, url, body, opts = {}) {
   const headers = {
     ...(opts.rawBody ? {} : { "Content-Type": "application/json" }),
     ...(cookie ? { Cookie: cookie } : {}),
+    ...generationHeaders,
     ...(opts.headers || {}),
   }
   const res = await fetch(`${BASE}${url}`, {
@@ -419,6 +423,7 @@ async function cleanup(ctx) {
 
 async function main() {
   const ctx = {}
+  generationHeaders = await getActiveGenerationHeaders(pool)
   await startServer()
   try {
     await testAuthAndSettings()
@@ -444,10 +449,11 @@ async function main() {
     if (item.detail) console.log(`   ${item.detail}`)
   }
   if (failed.length) process.exit(1)
+  await pool.end()
 }
 
 main().catch((err) => {
   stopServer()
   console.error(err)
-  process.exit(1)
+  pool.end().finally(() => process.exit(1))
 })

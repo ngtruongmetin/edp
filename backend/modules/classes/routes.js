@@ -4,11 +4,13 @@ const db = require("../../db")
 const updateExcel = require("../../utils/updateExcel")
 const { get, run, withTransaction, mapDatabaseError, isUniqueError } = require("../../utils/dbp")
 const { hashPin } = require("../../utils/pinSecurity")
+const { generationFenceRequestContext } = require("../../utils/schoolYearGenerationFence")
 
 const requireLogin = require("../../middleware/requireLogin")
 const requireRole = require("../../middleware/requireRole")
 
 const router = express.Router()
+router.use(generationFenceRequestContext)
 
 const DEFAULT_PASSWORD = process.env.CLASS_DEFAULT_PASSWORD
 const DEFAULT_PIN = process.env.CLASS_DEFAULT_PIN

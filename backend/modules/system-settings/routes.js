@@ -12,8 +12,10 @@ const {
   testConnection,
 } = require("../ai/configService")
 const SystemSettingService = require("./service")
+const { generationFenceRequestContext } = require("../../utils/schoolYearGenerationFence")
 
 const router = express.Router()
+router.use(generationFenceRequestContext)
 
 function toNumber(value) {
   if (value === "" || value === null || value === undefined) return NaN

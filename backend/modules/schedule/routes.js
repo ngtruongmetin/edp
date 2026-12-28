@@ -1,6 +1,7 @@
 const express = require("express")
 const db = require("../../db")
 const { all, get, run, withTransaction, mapDatabaseError } = require("../../utils/dbp")
+const { generationFenceRequestContext } = require("../../utils/schoolYearGenerationFence")
 
 const requireLogin = require("../../middleware/requireLogin")
 const requireRole = require("../../middleware/requireRole")
@@ -16,6 +17,7 @@ const {
 } = require("../../utils/weekState")
 
 const router = express.Router()
+router.use(generationFenceRequestContext)
 router.use((req, res, next) => {
   syncAllWeekStatuses((error) => next(error || undefined))
 })

@@ -1,5 +1,10 @@
 const db = require("../db")
+const { pool } = require("../config/database")
 const time = require("./time")
+const {
+  currentGenerationEnvelope,
+  withCurrentSchoolYearGenerationFence,
+} = require("./schoolYearGenerationFence")
 
 const WEEK_STATUSES = Object.freeze({
   NOT_SUMMARIZED: "not_summarized",
@@ -68,18 +73,21 @@ function syncWeekStatus(weekId, callback) {
 }
 
 function syncAllWeekStatuses(callback) {
-  db.run(
-    `
-      UPDATE schedule_weeks w
-      SET status = CASE
-        WHEN EXISTS (SELECT 1 FROM week_closings c WHERE c.week_id=w.id AND c.closed_at IS NOT NULL) THEN ?
-        WHEN COALESCE(w.end_datetime, w.end_date || ' 23:59:59') <= ? THEN ?
-        ELSE COALESCE(NULLIF(w.status, ''), ?)
-      END
-    `,
-    [WEEK_STATUSES.SUMMARIZED, time.now(), WEEK_STATUSES.LIMITED_EDIT, WEEK_STATUSES.NOT_SUMMARIZED],
-    (error) => callback(error),
-  )
+  const sql = `
+    UPDATE schedule_weeks w
+    SET status = CASE
+      WHEN EXISTS (SELECT 1 FROM week_closings c WHERE c.week_id=w.id AND c.closed_at IS NOT NULL) THEN $1
+      WHEN COALESCE(w.end_datetime, w.end_date || ' 23:59:59') <= $2 THEN $3
+      ELSE COALESCE(NULLIF(w.status, ''), $4)
+    END
+  `
+  const params = [WEEK_STATUSES.SUMMARIZED, time.now(), WEEK_STATUSES.LIMITED_EDIT, WEEK_STATUSES.NOT_SUMMARIZED]
+  if (currentGenerationEnvelope()) {
+    db.run(sql.replace(/\$([1-4])/g, "?"), params, (error) => callback(error))
+    return
+  }
+  withCurrentSchoolYearGenerationFence(pool, (client) => client.query(sql, params))
+    .then(() => callback(null), callback)
 }
 
 module.exports = {

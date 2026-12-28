@@ -4,10 +4,18 @@ const fs = require("fs")
 const path = require("path")
 
 const { pool } = require("../../config/database")
+const { configuredRoots, inspectFile, registerInspectedFile } = require("../school-year-lifecycle/fileRegistry")
+const { sendFileWithDownloadLease } = require("../school-year-lifecycle/downloadReaderLease")
+const {
+  beginFencedTransaction,
+  currentGenerationEnvelope,
+  generationFenceRequestContext,
+} = require("../../utils/schoolYearGenerationFence")
 const requireLogin = require("../../middleware/requireLogin")
 const requireRole = require("../../middleware/requireRole")
 
 const router = express.Router()
+router.use(generationFenceRequestContext)
 const USER_ROLES = ["gvcn", "ban_can_su", "co_do"]
 const REQUEST_TYPES = ["duty_complaint", "system_bug", "suggestion", "usage_support", "other", "absence_evidence"]
 const USER_REQUEST_TYPES = ["duty_complaint", "system_bug", "suggestion", "usage_support", "other"]
@@ -15,6 +23,7 @@ const TICKET_STATUSES = ["in_progress", "resolved"]
 const MAX_FILES = 5
 const MAX_FILE_BYTES = 8 * 1024 * 1024
 const UPLOAD_DIRECTORY = path.join(__dirname, "..", "..", "assets", "support")
+const FILE_ROOTS = configuredRoots()
 const FILE_TYPES = new Map([
   ["image/jpeg", "jpg"],
   ["image/png", "png"],
@@ -389,11 +398,12 @@ router.post("/", requireLogin, requireRole(USER_ROLES), async (req, res) => {
       : { weekId: null, sessionId: null }
 
     savedFiles = saveFiles(files)
+    const inspectedFiles = await Promise.all(savedFiles.map((file) => inspectFile(FILE_ROOTS, "assets", path.join(UPLOAD_DIRECTORY, file.filePath))))
     const now = new Date().toISOString()
     const client = await pool.connect()
     let ticketId
     try {
-      await client.query("BEGIN")
+      await beginFencedTransaction(client, currentGenerationEnvelope())
       const ticketResult = await client.query(
         `
           INSERT INTO support_tickets
@@ -410,10 +420,11 @@ router.post("/", requireLogin, requireRole(USER_ROLES), async (req, res) => {
       )
       const messageId = messageResult.rows[0].id
       for (const file of savedFiles) {
-        await client.query(
-          `INSERT INTO support_attachments (message_id, file_path, file_name, mime_type, sort_order, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+        const attachment = await client.query(
+          `INSERT INTO support_attachments (message_id, file_path, file_name, mime_type, sort_order, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
           [messageId, file.filePath, file.fileName, file.mimeType, file.sortOrder, now],
         )
+        await registerInspectedFile(client, inspectedFiles[file.sortOrder], { kind: "support_attachment", id: attachment.rows[0].id }, currentGenerationEnvelope())
       }
       await createNotification(client, { ticketId, messageId, recipientRole: "admin", now })
       await client.query("COMMIT")
@@ -456,7 +467,7 @@ router.get("/files/:fileId", requireLogin, async (req, res) => {
     if (!fs.existsSync(diskPath)) throw httpError(404, "Tệp đính kèm không còn tồn tại.")
     res.type(file.mime_type)
     res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(file.file_name)}`)
-    res.sendFile(diskPath)
+    await sendFileWithDownloadLease(pool, res, diskPath)
   } catch (error) {
     res.status(error.status || 500).json({ error: error.message || "Không thể mở tệp đính kèm." })
   }
@@ -490,20 +501,22 @@ router.post("/:id/messages", requireLogin, async (req, res) => {
     if (!body || body.length > 5000) throw httpError(400, "Nội dung phản hồi phải có từ 1 đến 5000 ký tự.")
     const ticket = await assertTicketAccess(ticketId, user)
     savedFiles = saveFiles(files)
+    const inspectedFiles = await Promise.all(savedFiles.map((file) => inspectFile(FILE_ROOTS, "assets", path.join(UPLOAD_DIRECTORY, file.filePath))))
     const now = new Date().toISOString()
     const client = await pool.connect()
     try {
-      await client.query("BEGIN")
+      await beginFencedTransaction(client, currentGenerationEnvelope())
       const messageResult = await client.query(
         `INSERT INTO support_messages (ticket_id, sender_role, sender_class_id, body, created_at) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
         [ticketId, user.role, user.role === "admin" ? null : user.class_id, body, now],
       )
       const messageId = messageResult.rows[0].id
       for (const file of savedFiles) {
-        await client.query(
-          `INSERT INTO support_attachments (message_id, file_path, file_name, mime_type, sort_order, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+        const attachment = await client.query(
+          `INSERT INTO support_attachments (message_id, file_path, file_name, mime_type, sort_order, created_at) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
           [messageId, file.filePath, file.fileName, file.mimeType, file.sortOrder, now],
         )
+        await registerInspectedFile(client, inspectedFiles[file.sortOrder], { kind: "support_attachment", id: attachment.rows[0].id }, currentGenerationEnvelope())
       }
       const nextStatus = user.role === "admin" ? "resolved" : "in_progress"
       await client.query(`UPDATE support_tickets SET status = $1, updated_at = $2 WHERE id = $3`, [nextStatus, now, ticketId])
@@ -534,7 +547,6 @@ router.post("/:id/messages", requireLogin, async (req, res) => {
 })
 
 router.delete("/:id", requireLogin, async (req, res) => {
-  let files = []
   try {
     const ticketId = parseId(req.params.id, "Yêu cầu hỗ trợ")
     const user = req.session.user
@@ -542,23 +554,13 @@ router.delete("/:id", requireLogin, async (req, res) => {
 
     const client = await pool.connect()
     try {
-      await client.query("BEGIN")
+      await beginFencedTransaction(client, currentGenerationEnvelope())
       const lockedTicket = await client.query(
         `SELECT id FROM support_tickets WHERE id = $1 FOR UPDATE`,
         [ticketId],
       )
       if (!lockedTicket.rows[0]) throw httpError(404, "Không tìm thấy yêu cầu hỗ trợ.")
 
-      const attachmentResult = await client.query(
-        `
-          SELECT attachment.file_path
-          FROM support_attachments attachment
-          JOIN support_messages message ON message.id = attachment.message_id
-          WHERE message.ticket_id = $1
-        `,
-        [ticketId],
-      )
-      files = attachmentResult.rows.map((file) => ({ filePath: file.file_path }))
       await client.query(`DELETE FROM support_tickets WHERE id = $1`, [ticketId])
       await client.query("COMMIT")
     } catch (error) {
@@ -568,7 +570,6 @@ router.delete("/:id", requireLogin, async (req, res) => {
       client.release()
     }
 
-    removeSavedFiles(files)
     res.json({ success: true })
   } catch (error) {
     res.status(error.status || 500).json({ error: error.message || "Không thể xóa yêu cầu hỗ trợ." })

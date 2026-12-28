@@ -3,6 +3,7 @@ import { dutyStorage } from "./storage"
 import type {
   DutyOfflineAttachment,
   DutyOfflineDataSnapshot,
+  DutyGenerationContext,
   DutyOfflineManifest,
   DutyOfflineOperation,
   DutyOfflineReadiness,
@@ -16,6 +17,7 @@ type DutyBootstrap = {
   ownerClass: string
   dutyClass: string
   week: DutyWeekSnapshot
+  generationContext?: DutyGenerationContext
 }
 
 const BCRYPT_HASH_PATTERN = /^\$2[aby]\$\d{2}\$.{53}$/
@@ -40,6 +42,7 @@ type ServerSession = {
 
 const repositories = new Map<string, OfflineDutyRepository>()
 const OFFLINE_ENABLED_KEY = "offline-duty-enabled"
+const INSTALLATION_ID_KEY = "offline-duty-installation-id"
 
 function nowIso() {
   return new Date().toISOString()
@@ -53,11 +56,12 @@ function localNumericId() {
   return -Math.floor(Date.now() * 1000 + Math.random() * 999)
 }
 
-function operation(ownerClass: string, clientId: string, kind: DutyOfflineOperation["kind"], payload: Record<string, unknown>, attachmentIds: string[] = []): DutyOfflineOperation {
+function operation(ownerClass: string, clientId: string, kind: DutyOfflineOperation["kind"], payload: Record<string, unknown>, attachmentIds: string[] = [], context?: DutyGenerationContext): DutyOfflineOperation {
   return {
     id: crypto.randomUUID(),
     clientId,
     ownerClass,
+    ...context,
     kind,
     createdAt: nowIso(),
     payload,
@@ -65,6 +69,16 @@ function operation(ownerClass: string, clientId: string, kind: DutyOfflineOperat
     status: "pending",
     retryCount: 0,
     nextAttemptAt: 0,
+  }
+}
+
+export function generationHeaders(context?: DutyGenerationContext) {
+  if (!context) return undefined
+  return {
+    "X-School-Year-ID": String(context.school_year_id),
+    "X-School-Year-Generation": String(context.generation),
+    "X-Generation-Capability": context.generation_capability,
+    "X-Installation-ID": context.installation_id,
   }
 }
 
@@ -81,6 +95,34 @@ export class OfflineDutyRepository {
 
   async isOfflineEnabled() {
     return (await dutyStorage.getMetadata<boolean>(OFFLINE_ENABLED_KEY)) ?? false
+  }
+
+  async getInstallationId() {
+    const existing = await dutyStorage.getMetadata<string>(INSTALLATION_ID_KEY)
+    if (existing) return existing
+    const created = crypto.randomUUID()
+    await dutyStorage.setMetadata(INSTALLATION_ID_KEY, created)
+    return created
+  }
+
+  private generationContext(value?: Partial<DutyGenerationContext> | null): DutyGenerationContext | null {
+    if (!value || !Number.isSafeInteger(value.school_year_id) || !Number.isSafeInteger(value.generation) || !value.generation_capability || !value.installation_id) return null
+    return {
+      school_year_id: Number(value.school_year_id),
+      generation: Number(value.generation),
+      generation_capability: value.generation_capability,
+      installation_id: value.installation_id,
+    }
+  }
+
+  private queueOperation(session: OfflineDutySession, kind: DutyOfflineOperation["kind"], payload: Record<string, unknown>, attachmentIds: string[] = []) {
+    const context = this.generationContext(session)
+    if (!context || session.generationDisposition) throw new Error("OFFLINE_GENERATION_UNAVAILABLE")
+    return operation(this.ownerClass, session.clientId, kind, payload, attachmentIds, context)
+  }
+
+  private assertQueueGeneration(session: OfflineDutySession) {
+    if (!this.generationContext(session) || session.generationDisposition) throw new Error("OFFLINE_GENERATION_UNAVAILABLE")
   }
 
   async clearOfflinePreload() {
@@ -105,7 +147,7 @@ export class OfflineDutyRepository {
   }
 
   private isValidOfflineData(value: DutyOfflineDataSnapshot | null): value is DutyOfflineDataSnapshot {
-    if (!value || value.version !== 1 || value.owner_class !== this.ownerClass || !value.week?.id) return false
+    if (!value || value.version !== 1 || value.owner_class !== this.ownerClass || !value.week?.id || !this.generationContext(value)) return false
     const generatedDay = String(value.generated_at || "").slice(0, 10)
     if (generatedDay !== schoolDate()) return false
     const validUntil = value.valid_until || `${value.week.end_date}T23:59:59+07:00`
@@ -125,20 +167,25 @@ export class OfflineDutyRepository {
   async syncOfflineData(force = false) {
     if (!(await this.isOfflineEnabled())) throw new Error("OFFLINE_DUTY_DISABLED")
     const cached = await this.getOfflineData()
+    const installationId = await this.getInstallationId()
+    const requestConfig = { headers: { "X-Installation-ID": installationId } }
     if (!force && this.isValidOfflineData(cached) && cached.data_version) {
-      const manifestResponse = await api.get<DutyOfflineManifest>("/duty/offline/manifest")
+      const manifestResponse = await api.get<DutyOfflineManifest>("/duty/offline/manifest", requestConfig)
       const manifest = manifestResponse.data
       if (
         manifest.version === cached.version &&
         manifest.owner_class === this.ownerClass &&
         manifest.week_id === cached.week.id &&
-        manifest.data_version === cached.data_version
+        manifest.data_version === cached.data_version &&
+        manifest.school_year_id === cached.school_year_id &&
+        manifest.generation === cached.generation &&
+        manifest.generation_capability === cached.generation_capability
       ) {
         return cached
       }
     }
 
-    const response = await api.get<DutyOfflineDataSnapshot>("/duty/offline/bootstrap")
+    const response = await api.get<DutyOfflineDataSnapshot>("/duty/offline/bootstrap", requestConfig)
     const snapshot = response.data
     if (!snapshot.data_version || !snapshot.valid_until || !this.isValidOfflineData(snapshot)) {
       throw new Error("OFFLINE_DATA_INCOMPLETE")
@@ -147,10 +194,14 @@ export class OfflineDutyRepository {
     const assignment = snapshot.assignments.find((item) => item.red_class === this.ownerClass)
     if (!assignment) throw new Error("OFFLINE_DATA_INCOMPLETE")
 
+    const generationContext = this.generationContext(snapshot)
+    if (!generationContext || generationContext.installation_id !== installationId) throw new Error("OFFLINE_GENERATION_UNAVAILABLE")
+
     const bootstrap = {
       ownerClass: this.ownerClass,
       dutyClass: assignment.duty_class,
       week: snapshot.week,
+      generationContext,
     }
     await dutyStorage.setMetadataEntries([
       { key: this.offlineDataKey(), value: snapshot },
@@ -164,15 +215,56 @@ export class OfflineDutyRepository {
     return dutyStorage.getMetadata<DutyOfflineDataSnapshot>(this.offlineDataKey())
   }
 
+  async getGenerationContext() {
+    return this.generationContext(await this.getOfflineData())
+  }
+
+  async quarantineOperations(operations: DutyOfflineOperation[], failureClass: DutyOfflineOperation["failureClass"], message: string) {
+    for (const item of operations) {
+      if (["completed", "cancelled"].includes(item.status)) continue
+      await dutyStorage.putOperation({
+        ...item,
+        status: "quarantined",
+        failureClass: failureClass || "unknown",
+        failureDisposition: "quarantined",
+        nextAttemptAt: Number.MAX_SAFE_INTEGER,
+        lastError: message,
+      })
+    }
+  }
+
+  async discardQuarantinedQueue() {
+    const operations = await dutyStorage.listOperations(this.ownerClass, true)
+    const quarantined = operations.filter((item) => ["unknown", "quarantined"].includes(item.status) || ["unknown", "quarantined"].includes(item.failureDisposition || ""))
+    const clientIds = new Set(quarantined.map((item) => item.clientId))
+    const sessions = await this.listSessions()
+    for (const session of sessions) {
+      if (session.generationDisposition === "unknown" || session.generationDisposition === "quarantined") clientIds.add(session.clientId)
+    }
+    for (const item of quarantined) await dutyStorage.deleteOperation(item.id)
+    for (const clientId of clientIds) {
+      await dutyStorage.deleteAttachmentsForSession(clientId)
+      await dutyStorage.deleteSession(clientId)
+    }
+    await this.clearOfflinePreload()
+    if (navigator.onLine) return this.syncOfflineData(true)
+    return null
+  }
+
   async getOfflineReadiness(): Promise<DutyOfflineReadiness> {
     const snapshot = await this.getOfflineData()
     return this.isValidOfflineData(snapshot)
       ? { ready: true, syncing: false, syncedAt: snapshot.generated_at }
-      : { ready: false, syncing: false }
+      : { ready: false, syncing: false, stale: Boolean(snapshot && !this.generationContext(snapshot)) }
   }
 
   async saveBootstrap(bootstrap: DutyBootstrap) {
-    await dutyStorage.setMetadata(this.bootstrapKey(), bootstrap)
+    const existing = await this.getBootstrap()
+    const snapshot = await this.getOfflineData()
+    await dutyStorage.setMetadata(this.bootstrapKey(), {
+      ...bootstrap,
+      generationContext: bootstrap.generationContext || this.generationContext(snapshot) || existing?.generationContext,
+    })
   }
 
   async getBootstrap() {
@@ -210,6 +302,8 @@ export class OfflineDutyRepository {
     }
     const snapshot = await this.getOfflineData()
     if (!this.isValidOfflineData(snapshot)) throw new Error("OFFLINE_DATA_NOT_READY")
+    const context = this.generationContext(snapshot)
+    if (!context) throw new Error("OFFLINE_GENERATION_UNAVAILABLE")
     const assignment = snapshot.assignments.find((item) => item.red_class === this.ownerClass)
     if (!assignment) throw new Error("OFFLINE_DATA_NOT_READY")
     const bootstrap = { ownerClass: this.ownerClass, dutyClass: assignment.duty_class, week: snapshot.week }
@@ -218,6 +312,7 @@ export class OfflineDutyRepository {
     const session: OfflineDutySession = {
       clientId,
       ownerClass: this.ownerClass,
+      ...context,
       localId: localNumericId(),
       date: schoolDate(),
       redClass: this.ownerClass,
@@ -236,7 +331,7 @@ export class OfflineDutyRepository {
       client_id: clientId,
       date: session.date,
       created_at: createdAt,
-    }))
+    }, [], context))
     return session
   }
 
@@ -301,11 +396,13 @@ export class OfflineDutyRepository {
     ))
     const offlineEnabled = await this.isOfflineEnabled()
     const clientId = local?.clientId || String(raw.client_id || "") || crypto.randomUUID()
+    const bootstrap = await this.getBootstrap()
+    const generationContext = local ? this.generationContext(local) : this.generationContext(bootstrap?.generationContext)
     if (offlineEnabled && !raw.client_id) {
-      await api.post("/duty/offline/sessions/claim", { session_id: raw.id, client_id: clientId })
+      if (!generationContext) throw new Error("OFFLINE_GENERATION_UNAVAILABLE")
+      await api.post("/duty/offline/sessions/claim", { session_id: raw.id, client_id: clientId }, { headers: generationHeaders(generationContext) })
     }
 
-    const bootstrap = await this.getBootstrap()
     const week = rawWeek || local?.week || bootstrap?.week
     if (!week) throw new Error("DUTY_WEEK_MISSING")
 
@@ -327,6 +424,7 @@ export class OfflineDutyRepository {
     const next: OfflineDutySession = {
       clientId,
       ownerClass: this.ownerClass,
+      ...(generationContext || {}),
       localId: local?.localId ?? localNumericId(),
       serverId: Number(raw.id),
       date: raw.date,
@@ -364,13 +462,14 @@ export class OfflineDutyRepository {
       score_delta: Number(rule.score_delta),
     }
     const next = { ...session, status: "draft" as const, signedAt: null, updatedAt: nowIso(), violations: [...session.violations, violation] }
-    await dutyStorage.putSession(next)
-    await dutyStorage.putOperation(operation(this.ownerClass, session.clientId, "add_violation", {
+    const queued = this.queueOperation(session, "add_violation", {
       violation_client_id: violationClientId,
       rule_id: rule.id,
       quantity,
       note,
-    }))
+    })
+    await dutyStorage.putSession(next)
+    await dutyStorage.putOperation(queued)
     return next
   }
 
@@ -379,6 +478,7 @@ export class OfflineDutyRepository {
       await api.delete(`/duty/violation/${violation.serverId || violation.id}`)
       return (await this.loadSessionById(Number(session.serverId || session.localId))) || session
     }
+    this.assertQueueGeneration(session)
     const storedSession = await dutyStorage.getSession(session.clientId)
     const storedViolation = storedSession?.violations.find((item) =>
       item.id === violation.id || (item.clientId && item.clientId === violation.clientId),
@@ -392,7 +492,7 @@ export class OfflineDutyRepository {
     )
     if (pendingAdd) await dutyStorage.putOperation({ ...pendingAdd, status: "cancelled" })
     if (!pendingAdd || storedViolation.serverId) {
-      await dutyStorage.putOperation(operation(this.ownerClass, session.clientId, "delete_violation", {
+      await dutyStorage.putOperation(this.queueOperation(session, "delete_violation", {
         violation_id: storedViolation.serverId,
         violation_client_id: storedViolation.clientId,
       }))
@@ -407,6 +507,7 @@ export class OfflineDutyRepository {
       await api.put(`/duty/violation/${violation.serverId || violation.id}`, { rule_id: rule.id, quantity, note })
       return (await this.loadSessionById(Number(session.serverId || session.localId))) || session
     }
+    this.assertQueueGeneration(session)
     const storedSession = await dutyStorage.getSession(session.clientId)
     const storedViolation = storedSession?.violations.find((item) =>
       item.id === violation.id || (item.clientId && item.clientId === violation.clientId),
@@ -425,7 +526,7 @@ export class OfflineDutyRepository {
         payload: { ...pendingAdd.payload, rule_id: rule.id, quantity, note },
       })
     } else {
-      await dutyStorage.putOperation(operation(this.ownerClass, session.clientId, "update_violation", {
+      await dutyStorage.putOperation(this.queueOperation(session, "update_violation", {
         violation_id: storedViolation.serverId,
         violation_client_id: storedViolation.clientId,
         rule_id: rule.id,
@@ -455,10 +556,14 @@ export class OfflineDutyRepository {
       return { id: crypto.randomUUID(), clientId: session.clientId, ownerClass: this.ownerClass, kind: "evidence" as const, blob: file, fileName: file.name, mimeType: file.type, byteSize: file.size, createdAt: nowIso() }
     }
     const attachmentId = crypto.randomUUID()
+    this.assertQueueGeneration(session)
+    const context = this.generationContext(session)
+    if (!context || session.generationDisposition) throw new Error("OFFLINE_GENERATION_UNAVAILABLE")
     const attachment: DutyOfflineAttachment = {
       id: attachmentId,
       clientId: session.clientId,
       ownerClass: this.ownerClass,
+      ...context,
       kind: "evidence",
       blob: file,
       fileName: file.name || `minh-chung-${Date.now()}.jpg`,
@@ -467,7 +572,7 @@ export class OfflineDutyRepository {
       createdAt: nowIso(),
     }
     await dutyStorage.putAttachment(attachment)
-    await dutyStorage.putOperation(operation(this.ownerClass, session.clientId, "upload_evidence", {}, [attachmentId]))
+    await dutyStorage.putOperation(this.queueOperation(session, "upload_evidence", {}, [attachmentId]))
     await dutyStorage.putSession({
       ...session,
       status: "draft",
@@ -493,6 +598,7 @@ export class OfflineDutyRepository {
           id: crypto.randomUUID(),
           clientId: session.clientId,
           ownerClass: this.ownerClass,
+          ...this.generationContext(session),
           kind: "evidence",
           blob: response.data,
           fileName: String(image.file_name || `minh-chung-${serverId}`),
@@ -514,12 +620,13 @@ export class OfflineDutyRepository {
       await dutyStorage.putSession({ ...session, status: "draft", signedAt: null, updatedAt: nowIso() })
       return
     }
+    this.assertQueueGeneration(session)
     const storedAttachment = await dutyStorage.getAttachment(attachment.id) || attachment
     const operations = await dutyStorage.listOperations(this.ownerClass, true)
     const pendingUpload = operations.find((item) => item.kind === "upload_evidence" && item.attachmentIds.includes(attachment.id) && item.status === "pending")
     if (pendingUpload) await dutyStorage.putOperation({ ...pendingUpload, status: "cancelled" })
     if (storedAttachment.serverId) {
-      await dutyStorage.putOperation(operation(this.ownerClass, session.clientId, "delete_evidence", { image_id: storedAttachment.serverId }))
+      await dutyStorage.putOperation(this.queueOperation(session, "delete_evidence", { image_id: storedAttachment.serverId }))
     }
     await dutyStorage.deleteAttachment(attachment.id)
     await dutyStorage.putSession({ ...session, status: "draft", signedAt: null, updatedAt: nowIso() })
@@ -532,7 +639,8 @@ export class OfflineDutyRepository {
       form.append("pin", "")
       throw new Error("ONLINE_SIGNATURE_REQUIRES_PIN")
     }
-    await dutyStorage.putOperation(operation(this.ownerClass, session.clientId, "sign", {
+    this.assertQueueGeneration(session)
+    await dutyStorage.putOperation(this.queueOperation(session, "sign", {
       signature_svg: signatureSvg,
       signature_width: 600,
       signature_height: 240,
