@@ -70,6 +70,45 @@ async function main() {
   const admin = client(), owner = client(), replacement = client(), stranger = client()
   await admin("POST", "/api/auth/admin/login", { username: `qa-${suffix}`, password: "qa-handover-password" })
   for (const [request, name] of [[owner, a], [replacement, c], [stranger, outsider]]) await request("POST", "/api/auth/login", { role: "co_do", class_name: name, password: "qa-handover-password" })
+  const repairWeek = (await pool.query(
+    `INSERT INTO schedule_weeks(month_id,week_number,start_date,end_date,status) VALUES($1,$2,$3,$4,'not_summarized') RETURNING id`,
+    [month.id, Number(suffix) + 3, today, dateOffset(today, 2)],
+  )).rows[0].id
+  fixture.weekIds.push(repairWeek)
+  const legacyRepairWeek = (await pool.query(
+    `INSERT INTO schedule_weeks(month_id,week_number,start_date,end_date,status) VALUES($1,$2,$3,$4,'not_summarized') RETURNING id`,
+    [month.id, Number(suffix) + 4, today, dateOffset(today, 2)],
+  )).rows[0].id
+  fixture.weekIds.push(legacyRepairWeek)
+  await pool.query(`INSERT INTO schedule_assignments(week_id,red_class,duty_class) VALUES($1,$2,$3)`, [legacyRepairWeek, a, b])
+  await owner("GET", `/api/duty/co_do/week/${legacyRepairWeek}`)
+  let legacySessions = []
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    legacySessions = (await pool.query(`SELECT red_class,duty_class FROM duty_sessions WHERE week_id=$1 AND date=$2 ORDER BY red_class`, [legacyRepairWeek, today])).rows
+    if (legacySessions.length === 1) break
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.deepEqual(legacySessions, [{ red_class: a, duty_class: b }], "Weeks without schedule history should use their base assignments")
+  await pool.query(`INSERT INTO schedule_assignments(week_id,red_class,duty_class) VALUES($1,$2,$3),($1,$4,$5)`, [repairWeek, a, b, d, e])
+  await pool.query(
+    `INSERT INTO schedule_assignment_versions(week_id,effective_date,assignments,previous_assignments,actor,created_at)
+     VALUES($1,$2,$3::jsonb,$4::jsonb,'qa',$5)`,
+    [repairWeek, tomorrow, JSON.stringify([{ red_class: c, duty_class: b }, { red_class: a, duty_class: f }, { red_class: d, duty_class: e }]), JSON.stringify([{ red_class: a, duty_class: b }, { red_class: d, duty_class: e }]), time.now()],
+  )
+  await owner("GET", `/api/duty/co_do/week/${repairWeek}`)
+  let repairedSessions = []
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    repairedSessions = (await pool.query(`SELECT red_class,duty_class FROM duty_sessions WHERE week_id=$1 AND date=$2 ORDER BY red_class`, [repairWeek, today])).rows
+    if (repairedSessions.length === 3) break
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.deepEqual(repairedSessions, [
+    { red_class: a, duty_class: f },
+    { red_class: c, duty_class: b },
+    { red_class: d, duty_class: e },
+  ], "Missing sessions should use the newest schedule version even when it starts tomorrow")
+  await owner("GET", `/api/duty/co_do/week/${repairWeek}`)
+  assert.equal((await pool.query(`SELECT count(*)::int AS count FROM duty_sessions WHERE week_id=$1 AND date=$2`, [repairWeek, today])).rows[0].count, 3, "Repair stays idempotent")
   const next = [{ red_class: c, duty_class: b }, { red_class: a, duty_class: f }, { red_class: d, duty_class: e }]
   const saved = await admin("POST", "/api/schedule/save", { week_id: week, assignments: next })
   assert.equal(saved.effective_date, tomorrow)

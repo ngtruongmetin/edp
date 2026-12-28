@@ -355,7 +355,26 @@ function ensureDailySessionsForDate({ weekId, date }, cb) {
             a.duty_class,
             'draft' as status,
             ? as created_at
-          FROM schedule_assignments_for_date(?, ?) a
+          FROM (
+            SELECT item->>'red_class' AS red_class, item->>'duty_class' AS duty_class
+            FROM (
+              SELECT assignments
+              FROM schedule_assignment_versions
+              WHERE week_id=?
+              ORDER BY id DESC
+              LIMIT 1
+            ) latest
+            CROSS JOIN LATERAL jsonb_array_elements(latest.assignments) item
+            JOIN classes red ON red.name = item->>'red_class'
+            JOIN classes duty ON duty.name = item->>'duty_class'
+            UNION ALL
+            SELECT assignment.red_class, assignment.duty_class
+            FROM schedule_assignments assignment
+            WHERE assignment.week_id=?
+              AND NOT EXISTS (
+                SELECT 1 FROM schedule_assignment_versions WHERE week_id=?
+              )
+          ) a
           WHERE NOT EXISTS (
               SELECT 1
               FROM duty_sessions s
@@ -365,7 +384,7 @@ function ensureDailySessionsForDate({ weekId, date }, cb) {
             )
           ON CONFLICT (week_id, date, red_class) DO NOTHING
         `,
-        [weekId, date, now, weekId, date, weekId, date],
+        [weekId, date, now, weekId, weekId, weekId, weekId, date],
         function (err) {
           if (err) {
             db.run("ROLLBACK", () => cb(err))
