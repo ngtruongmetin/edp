@@ -121,6 +121,12 @@ mod tests {
             id: uuid::Uuid::new_v4(),
             client_id: uuid::Uuid::new_v4(),
             owner_class: "12A1".into(),
+            generation: Some(edp_core::DutyGenerationEnvelope {
+                school_year_id: 4,
+                generation: 1,
+                generation_capability: "test-capability".into(),
+                installation_id: "test-installation".into(),
+            }),
             kind: edp_core::DutyOperationKind::CreateSession,
             sequence: Some(1),
             created_at: "2026-12-25T00:00:00Z".into(),
@@ -130,6 +136,8 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            failure_class: None,
+            failure_disposition: None,
             completed_at: None,
         };
         let json = serde_json::to_string(&operation).unwrap();

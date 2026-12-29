@@ -209,6 +209,50 @@ pub enum DutyQueueStatus {
     Completed,
     Failed,
     Cancelled,
+    Unknown,
+    Quarantined,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DutyGenerationEnvelope {
+    pub school_year_id: u64,
+    pub generation: u64,
+    pub generation_capability: String,
+    pub installation_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DutyFailureClass {
+    Network,
+    Server,
+    MaintenanceMode,
+    GenerationClosed,
+    IdempotencyConflict,
+    GenerationRequired,
+    GenerationCapabilityInvalid,
+    AttachmentMissing,
+    AttachmentCorrupt,
+    Validation,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DutyFailureDisposition {
+    Retryable,
+    Paused,
+    Terminal,
+    Unknown,
+    Quarantined,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DutyGenerationDisposition {
+    Current,
+    Stale,
+    Unknown,
+    Quarantined,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +260,8 @@ pub struct DutyOperation {
     pub id: Uuid,
     pub client_id: Uuid,
     pub owner_class: String,
+    #[serde(default)]
+    pub generation: Option<DutyGenerationEnvelope>,
     pub kind: DutyOperationKind,
     #[serde(default)]
     pub sequence: Option<u64>,
@@ -226,7 +272,45 @@ pub struct DutyOperation {
     pub retry_count: u32,
     pub next_attempt_at_ms: u64,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub failure_class: Option<DutyFailureClass>,
+    #[serde(default)]
+    pub failure_disposition: Option<DutyFailureDisposition>,
     pub completed_at: Option<String>,
+}
+
+impl DutyOperation {
+    pub fn generation_disposition(
+        &self,
+        active: Option<&DutyGenerationEnvelope>,
+    ) -> DutyGenerationDisposition {
+        if self.status == DutyQueueStatus::Unknown
+            || self.status == DutyQueueStatus::Failed && self.failure_disposition.is_none()
+            || self.failure_disposition == Some(DutyFailureDisposition::Unknown)
+        {
+            return DutyGenerationDisposition::Unknown;
+        }
+        if self.status == DutyQueueStatus::Quarantined
+            || self.status == DutyQueueStatus::Failed
+                && self.failure_disposition == Some(DutyFailureDisposition::Quarantined)
+            || self.failure_disposition == Some(DutyFailureDisposition::Quarantined)
+        {
+            return DutyGenerationDisposition::Quarantined;
+        }
+        let Some(generation) = self.generation.as_ref() else {
+            return DutyGenerationDisposition::Unknown;
+        };
+        let Some(active) = active else {
+            return DutyGenerationDisposition::Unknown;
+        };
+        if generation.school_year_id != active.school_year_id
+            || generation.generation != active.generation
+            || generation.installation_id != active.installation_id
+        {
+            return DutyGenerationDisposition::Stale;
+        }
+        DutyGenerationDisposition::Current
+    }
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -245,9 +329,14 @@ impl DutyOperation {
             DutyQueueStatus::Pending | DutyQueueStatus::Syncing => {
                 self.status = DutyQueueStatus::Syncing;
                 self.last_error = None;
+                self.failure_class = None;
+                self.failure_disposition = None;
                 Ok(())
             }
-            DutyQueueStatus::Completed | DutyQueueStatus::Cancelled => Err(QueueError::Terminal),
+            DutyQueueStatus::Completed
+            | DutyQueueStatus::Cancelled
+            | DutyQueueStatus::Unknown
+            | DutyQueueStatus::Quarantined => Err(QueueError::Terminal),
             DutyQueueStatus::Failed => Err(QueueError::CannotStart),
         }
     }
@@ -259,6 +348,23 @@ impl DutyOperation {
         self.status = DutyQueueStatus::Completed;
         self.completed_at = Some(completed_at);
         self.last_error = None;
+        self.failure_class = None;
+        self.failure_disposition = None;
+        Ok(())
+    }
+
+    pub fn mark_reconciled_completed(&mut self, completed_at: String) -> Result<(), QueueError> {
+        if matches!(self.status, DutyQueueStatus::Completed) {
+            return Ok(());
+        }
+        if self.status == DutyQueueStatus::Cancelled {
+            return Err(QueueError::Terminal);
+        }
+        self.status = DutyQueueStatus::Completed;
+        self.completed_at = Some(completed_at);
+        self.last_error = None;
+        self.failure_class = None;
+        self.failure_disposition = None;
         Ok(())
     }
 
@@ -278,12 +384,30 @@ impl DutyOperation {
         } else {
             DutyQueueStatus::Failed
         };
+        self.failure_class = Some(if retryable {
+            DutyFailureClass::Network
+        } else {
+            DutyFailureClass::Validation
+        });
+        self.failure_disposition = Some(if retryable {
+            DutyFailureDisposition::Retryable
+        } else {
+            DutyFailureDisposition::Terminal
+        });
         self.next_attempt_at_ms = if retryable {
             now_ms.saturating_add(retry_delay(self.retry_count))
         } else {
             u64::MAX
         };
         Ok(())
+    }
+
+    pub fn quarantine(&mut self, message: String, failure_class: DutyFailureClass) {
+        self.status = DutyQueueStatus::Quarantined;
+        self.last_error = Some(message);
+        self.next_attempt_at_ms = u64::MAX;
+        self.failure_class = Some(failure_class);
+        self.failure_disposition = Some(DutyFailureDisposition::Quarantined);
     }
 }
 
@@ -304,6 +428,12 @@ mod tests {
             id: Uuid::new_v4(),
             client_id: Uuid::new_v4(),
             owner_class: "12A1".into(),
+            generation: Some(DutyGenerationEnvelope {
+                school_year_id: 4,
+                generation: 1,
+                generation_capability: "test-capability".into(),
+                installation_id: "test-installation".into(),
+            }),
             kind: DutyOperationKind::CreateSession,
             sequence: Some(1),
             created_at: "2026-12-25T00:00:00Z".into(),
@@ -313,6 +443,8 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            failure_class: None,
+            failure_disposition: None,
             completed_at: None,
         }
     }
@@ -438,6 +570,21 @@ mod tests {
         assert_eq!(retry_delay(1), 1_000);
         assert_eq!(retry_delay(2), 2_000);
         assert_eq!(retry_delay(20), 60_000);
+    }
+
+    #[test]
+    fn legacy_duty_operation_deserializes_without_generation_or_failure_metadata() {
+        let mut value = serde_json::to_value(operation()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.remove("generation");
+        object.remove("failure_class");
+        object.remove("failure_disposition");
+
+        let legacy: DutyOperation = serde_json::from_value(value).unwrap();
+
+        assert!(legacy.generation.is_none());
+        assert!(legacy.failure_class.is_none());
+        assert!(legacy.failure_disposition.is_none());
     }
 
     #[test]

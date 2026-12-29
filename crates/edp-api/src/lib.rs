@@ -1,6 +1,12 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
-use edp_core::ScheduleWeek;
+use edp_application::{
+    DutyAttachmentError, DutyAttachmentStore, DutyOperationGateway, GatewayError, PortFuture,
+};
+use edp_core::{DutyOperation, DutyOperationKind, ScheduleWeek};
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
@@ -12,7 +18,11 @@ pub enum ApiError {
     #[error("network request failed: {0}")]
     Request(#[from] reqwest::Error),
     #[error("server returned {status}: {message}")]
-    Server { status: StatusCode, message: String },
+    Server {
+        status: StatusCode,
+        code: Option<String>,
+        message: String,
+    },
     #[error("session store failed: {0}")]
     SessionStore(String),
     #[error("API runtime failed: {0}")]
@@ -54,6 +64,7 @@ pub struct ApiClient {
     base_url: String,
     client: Client,
     sessions: Arc<dyn SessionStore>,
+    attachments: Option<Arc<dyn DutyAttachmentStore>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -99,6 +110,32 @@ pub struct AccountProfile {
     pub password_changed: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct DutyBootstrap {
+    pub owner_class: String,
+    pub school_year_id: u64,
+    pub generation: u64,
+    pub generation_capability: String,
+    pub installation_id: String,
+}
+
+#[derive(Serialize)]
+struct OperationStatusRequest<'a> {
+    operation_ids: Vec<String>,
+    known_session_client_ids: &'a [String],
+}
+
+#[derive(Deserialize)]
+struct OperationStatusResponse {
+    completed: Vec<CompletedOperation>,
+}
+
+#[derive(Deserialize)]
+struct CompletedOperation {
+    operation_id: uuid::Uuid,
+    operation_type: String,
+}
+
 #[derive(Deserialize)]
 struct WeeksResponse {
     weeks: Vec<ScheduleWeek>,
@@ -110,12 +147,21 @@ impl ApiClient {
         if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
             return Err(ApiError::InvalidBaseUrl(base_url.to_owned()));
         }
-        let client = Client::builder().build()?;
+        let client = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(0)
+            .build()?;
         Ok(Self {
             base_url: base_url.to_owned(),
             client,
             sessions,
+            attachments: None,
         })
+    }
+
+    pub fn with_duty_attachment_store(mut self, attachments: Arc<dyn DutyAttachmentStore>) -> Self {
+        self.attachments = Some(attachments);
+        self
     }
 
     pub async fn login_class(
@@ -205,12 +251,230 @@ impl ApiClient {
         Ok(response.weeks)
     }
 
-    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        self.get_inner(path).await
+    pub async fn duty_bootstrap(&self, installation_id: &str) -> Result<DutyBootstrap, ApiError> {
+        let response = self
+            .client
+            .get(format!("{}/duty/offline/bootstrap", self.base_url))
+            .header("x-installation-id", installation_id);
+        self.send(response).await
     }
 
-    async fn get_inner<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        let mut request = self.client.get(format!("{}{path}", self.base_url));
+    async fn submit_duty(&self, operation: &DutyOperation) -> Result<(), GatewayError> {
+        let generation = operation.generation.as_ref().ok_or_else(|| {
+            GatewayError::generation_closed("Duty operation has no verified generation.")
+        })?;
+        let (path, mut body) = duty_request(operation).map_err(GatewayError::permanent)?;
+        let request = match operation.kind {
+            DutyOperationKind::UploadEvidence | DutyOperationKind::Sign => {
+                let form = self.duty_multipart(operation, &mut body).await?;
+                self.client
+                    .post(format!("{}{path}", self.base_url))
+                    .multipart(form)
+            }
+            _ => {
+                let object = body.as_object_mut().ok_or_else(|| {
+                    GatewayError::permanent("Duty operation payload must be a JSON object.")
+                })?;
+                object.insert("operation_id".into(), operation.id.to_string().into());
+                object.insert("client_id".into(), operation.client_id.to_string().into());
+                self.client
+                    .post(format!("{}{path}", self.base_url))
+                    .json(&body)
+            }
+        };
+        let mut request = request;
+        if let Some(cookie) = self
+            .sessions
+            .load_cookie()
+            .map_err(GatewayError::retryable)?
+        {
+            request = request.header(header::COOKIE, cookie);
+        }
+        request = request
+            .header("x-school-year-id", generation.school_year_id.to_string())
+            .header(
+                "x-school-year-generation",
+                generation.generation.to_string(),
+            )
+            .header("x-generation-capability", &generation.generation_capability)
+            .header("x-installation-id", &generation.installation_id);
+        let response = request
+            .send()
+            .await
+            .map_err(|error| GatewayError::retryable(error.to_string()))?;
+        self.capture_cookie(&response)
+            .map_err(|error| GatewayError::retryable(error.to_string()))?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let value = response
+            .json::<serde_json::Value>()
+            .await
+            .unwrap_or_default();
+        let code = value
+            .get("code")
+            .and_then(|value| value.as_str())
+            .unwrap_or_default();
+        let message = value
+            .get("error")
+            .and_then(|value| value.as_str())
+            .unwrap_or("Duty synchronization failed.")
+            .to_owned();
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            let _ = self.sessions.clear();
+        }
+        Err(gateway_error_for(status, code, message))
+    }
+
+    async fn duty_multipart(
+        &self,
+        operation: &DutyOperation,
+        payload: &mut serde_json::Value,
+    ) -> Result<reqwest::multipart::Form, GatewayError> {
+        let mut form =
+            reqwest::multipart::Form::new().text("operation_id", operation.id.to_string());
+        let mut attachment_ids = operation.attachment_ids.iter();
+        match operation.kind {
+            DutyOperationKind::UploadEvidence => {
+                let id = attachment_ids.next().ok_or_else(|| {
+                    GatewayError::attachment_missing("Thiếu attachment cho ảnh minh chứng.")
+                })?;
+                if attachment_ids.next().is_some() {
+                    return Err(GatewayError::attachment_corrupt(
+                        "Operation upload phải tham chiếu đúng một attachment.",
+                    ));
+                }
+                let attachment = self.load_duty_attachment(*id).await?;
+                form = form.part(
+                    "file",
+                    multipart_part(attachment.file_name, attachment.mime_type, attachment.bytes)?,
+                );
+            }
+            DutyOperationKind::Sign => {
+                if let Some(id) = attachment_ids.next() {
+                    if attachment_ids.next().is_some() {
+                        return Err(GatewayError::attachment_corrupt(
+                            "Operation ký chỉ được có tối đa một ảnh chữ ký.",
+                        ));
+                    }
+                    let attachment = self.load_duty_attachment(*id).await?;
+                    form = form.part(
+                        "photo",
+                        multipart_part(
+                            attachment.file_name,
+                            attachment.mime_type,
+                            attachment.bytes,
+                        )?,
+                    );
+                }
+                let object = payload.as_object_mut().ok_or_else(|| {
+                    GatewayError::permanent("Signature payload must be a JSON object.")
+                })?;
+                let svg = object
+                    .get("signature_svg")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let has_photo = !operation.attachment_ids.is_empty();
+                if svg.is_none() && !has_photo {
+                    return Err(GatewayError::permanent(
+                        "Cần chữ ký SVG hoặc ảnh chữ ký trước khi gửi.",
+                    ));
+                }
+                if let Some(svg) = svg {
+                    form = form
+                        .text("signature_svg", svg.to_owned())
+                        .text(
+                            "signature_width",
+                            positive_dimension(object.get("signature_width"), 600).to_string(),
+                        )
+                        .text(
+                            "signature_height",
+                            positive_dimension(object.get("signature_height"), 240).to_string(),
+                        );
+                }
+            }
+            _ => return Err(GatewayError::permanent("Operation is not multipart.")),
+        }
+        Ok(form)
+    }
+
+    async fn load_duty_attachment(
+        &self,
+        id: uuid::Uuid,
+    ) -> Result<edp_application::DutyAttachment, GatewayError> {
+        let store = self.attachments.as_ref().ok_or_else(|| {
+            GatewayError::attachment_missing("Kho attachment chưa được cấu hình.")
+        })?;
+        store
+            .load_attachment(id)
+            .await
+            .map_err(|error| match error {
+                DutyAttachmentError::Missing => {
+                    GatewayError::attachment_missing(format!("Không tìm thấy attachment {id}."))
+                }
+                DutyAttachmentError::Corrupt(_) => GatewayError::attachment_corrupt(
+                    "Tệp đính kèm bị hỏng hoặc metadata không khớp; operation đã được cách ly.",
+                ),
+                DutyAttachmentError::Storage(message) => {
+                    GatewayError::retryable(format!("Không đọc được tệp đính kèm: {message}"))
+                }
+            })
+    }
+
+    async fn reconcile_duty_operations(
+        &self,
+        operations: &[DutyOperation],
+    ) -> Result<Vec<uuid::Uuid>, GatewayError> {
+        let candidates = operations
+            .iter()
+            .filter(|operation| {
+                operation.kind != DutyOperationKind::CreateSession
+                    && !matches!(
+                        operation.status,
+                        edp_core::DutyQueueStatus::Completed | edp_core::DutyQueueStatus::Cancelled
+                    )
+            })
+            .collect::<Vec<_>>();
+        let mut completed = Vec::new();
+        for chunk in candidates.chunks(100) {
+            let operation_ids = chunk
+                .iter()
+                .map(|operation| operation.id.to_string())
+                .collect();
+            let known_session_client_ids = chunk
+                .iter()
+                .map(|operation| operation.client_id.to_string())
+                .collect::<Vec<_>>();
+            let request = OperationStatusRequest {
+                operation_ids,
+                known_session_client_ids: &known_session_client_ids,
+            };
+            let result: Result<OperationStatusResponse, ApiError> =
+                self.post("/duty/offline/operations/status", &request).await;
+            let response = result.map_err(gateway_error_for_api)?;
+            for item in response.completed {
+                let Some(operation) = chunk
+                    .iter()
+                    .find(|operation| operation.id == item.operation_id)
+                else {
+                    continue;
+                };
+                if item.operation_type != duty_operation_type(operation.kind) {
+                    continue;
+                }
+                completed.push(item.operation_id);
+            }
+        }
+        Ok(completed)
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<T, ApiError> {
+        let mut request = request;
         if let Some(cookie) = self
             .sessions
             .load_cookie()
@@ -221,6 +485,15 @@ impl ApiClient {
         let response = request.send().await?;
         self.capture_cookie(&response)?;
         self.decode(response).await
+    }
+
+    async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        self.get_inner(path).await
+    }
+
+    async fn get_inner<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        self.send(self.client.get(format!("{}{path}", self.base_url)))
+            .await
     }
 
     async fn post<T: DeserializeOwned, B: Serialize>(
@@ -238,20 +511,11 @@ impl ApiClient {
         path: &str,
         body: &serde_json::Value,
     ) -> Result<T, ApiError> {
-        let mut request = self
+        let request = self
             .client
             .post(format!("{}{path}", self.base_url))
             .json(body);
-        if let Some(cookie) = self
-            .sessions
-            .load_cookie()
-            .map_err(ApiError::SessionStore)?
-        {
-            request = request.header(header::COOKIE, cookie);
-        }
-        let response = request.send().await?;
-        self.capture_cookie(&response)?;
-        self.decode(response).await
+        self.send(request).await
     }
 
     fn capture_cookie(&self, response: &reqwest::Response) -> Result<(), ApiError> {
@@ -276,29 +540,165 @@ impl ApiClient {
     ) -> Result<T, ApiError> {
         let status = response.status();
         if !status.is_success() {
-            let message = response
+            let value = response
                 .json::<serde_json::Value>()
                 .await
-                .ok()
-                .and_then(|body| {
-                    body.get("error")
-                        .or_else(|| body.get("message"))
-                        .and_then(|value| value.as_str())
-                        .map(str::to_owned)
-                })
+                .unwrap_or_default();
+            let code = value
+                .get("code")
+                .and_then(|value| value.as_str())
+                .map(str::to_owned);
+            let message = value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .and_then(|value| value.as_str())
+                .map(str::to_owned)
                 .unwrap_or_else(|| status.to_string());
             if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                 self.sessions.clear().map_err(ApiError::SessionStore)?;
             }
-            return Err(ApiError::Server { status, message });
+            return Err(ApiError::Server {
+                status,
+                code,
+                message,
+            });
         }
         Ok(response.json().await?)
     }
 }
 
+impl DutyOperationGateway for ApiClient {
+    fn submit<'a>(
+        &'a self,
+        operation: &'a DutyOperation,
+    ) -> PortFuture<'a, Result<(), GatewayError>> {
+        Box::pin(self.submit_duty(operation))
+    }
+
+    fn reconcile_completed<'a>(
+        &'a self,
+        operations: &'a [DutyOperation],
+    ) -> PortFuture<'a, Result<Vec<uuid::Uuid>, GatewayError>> {
+        Box::pin(self.reconcile_duty_operations(operations))
+    }
+}
+
+fn duty_operation_type(kind: DutyOperationKind) -> &'static str {
+    match kind {
+        DutyOperationKind::CreateSession => "create_session",
+        DutyOperationKind::AddViolation => "add_violation",
+        DutyOperationKind::UpdateViolation => "update_violation",
+        DutyOperationKind::DeleteViolation => "delete_violation",
+        DutyOperationKind::UploadEvidence => "upload_evidence",
+        DutyOperationKind::DeleteEvidence => "delete_evidence",
+        DutyOperationKind::Sign => "sign",
+    }
+}
+
+fn gateway_error_for(status: StatusCode, code: &str, message: String) -> GatewayError {
+    match code {
+        "GENERATION_CLOSED" => GatewayError::generation_closed(message),
+        "GENERATION_REQUIRED" => GatewayError::generation_required(message),
+        "GENERATION_CAPABILITY_INVALID" => GatewayError::generation_capability_invalid(message),
+        "IDEMPOTENCY_CONFLICT" => GatewayError {
+            message,
+            retryable: false,
+            failure_class: edp_core::DutyFailureClass::IdempotencyConflict,
+        },
+        "MAINTENANCE_MODE" => GatewayError::maintenance(message),
+        _ if !status.is_client_error()
+            || status == StatusCode::TOO_MANY_REQUESTS
+            || status == StatusCode::REQUEST_TIMEOUT =>
+        {
+            GatewayError::retryable(message)
+        }
+        _ => GatewayError::permanent(message),
+    }
+}
+
+fn gateway_error_for_api(error: ApiError) -> GatewayError {
+    match error {
+        ApiError::Server {
+            status,
+            code,
+            message,
+        } => gateway_error_for(status, code.as_deref().unwrap_or_default(), message),
+        ApiError::Request(error) => GatewayError::retryable(error.to_string()),
+        ApiError::SessionStore(message) | ApiError::Runtime(message) => {
+            GatewayError::retryable(message)
+        }
+        ApiError::InvalidBaseUrl(message) => GatewayError::permanent(message),
+    }
+}
+
+fn duty_request(operation: &DutyOperation) -> Result<(String, serde_json::Value), String> {
+    let client = operation.client_id;
+    let endpoint = match operation.kind {
+        DutyOperationKind::CreateSession => "/duty/offline/sessions".into(),
+        DutyOperationKind::AddViolation => format!("/duty/offline/sessions/{client}/violations"),
+        DutyOperationKind::UpdateViolation => {
+            format!("/duty/offline/sessions/{client}/violations/update")
+        }
+        DutyOperationKind::DeleteViolation => {
+            format!("/duty/offline/sessions/{client}/violations/delete")
+        }
+        DutyOperationKind::DeleteEvidence => {
+            format!("/duty/offline/sessions/{client}/evidences/delete")
+        }
+        DutyOperationKind::UploadEvidence => {
+            format!("/duty/offline/sessions/{client}/evidences")
+        }
+        DutyOperationKind::Sign => format!("/duty/offline/sessions/{client}/sign"),
+    };
+    Ok((endpoint, operation.payload.clone()))
+}
+
+fn multipart_part(
+    file_name: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+) -> Result<reqwest::multipart::Part, GatewayError> {
+    reqwest::multipart::Part::bytes(bytes)
+        .file_name(file_name)
+        .mime_str(&mime_type)
+        .map_err(|error| GatewayError::attachment_corrupt(error.to_string()))
+}
+
+fn positive_dimension(value: Option<&serde_json::Value>, default: u64) -> u64 {
+    value
+        .and_then(|value| {
+            value
+                .as_u64()
+                .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+        })
+        .filter(|value| *value > 0)
+        .unwrap_or(default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn operation(kind: DutyOperationKind) -> DutyOperation {
+        DutyOperation {
+            id: uuid::Uuid::new_v4(),
+            client_id: uuid::Uuid::new_v4(),
+            owner_class: "12A1".into(),
+            generation: None,
+            kind,
+            sequence: Some(1),
+            created_at: "2026-12-29T00:00:00Z".into(),
+            payload: serde_json::json!({"signature_svg":"<svg/>"}),
+            attachment_ids: Vec::new(),
+            status: edp_core::DutyQueueStatus::Pending,
+            retry_count: 0,
+            next_attempt_at_ms: 0,
+            last_error: None,
+            failure_class: None,
+            failure_disposition: None,
+            completed_at: None,
+        }
+    }
 
     #[test]
     fn memory_session_store_round_trips_and_clears_cookie() {
@@ -327,6 +727,60 @@ mod tests {
     }
 
     #[test]
+    fn attachment_and_sign_routes_match_node_offline_contract() {
+        let upload = operation(DutyOperationKind::UploadEvidence);
+        let (upload_path, _) = duty_request(&upload).unwrap();
+        assert_eq!(
+            upload_path,
+            format!("/duty/offline/sessions/{}/evidences", upload.client_id)
+        );
+
+        let sign = operation(DutyOperationKind::Sign);
+        let (sign_path, _) = duty_request(&sign).unwrap();
+        assert_eq!(
+            sign_path,
+            format!("/duty/offline/sessions/{}/sign", sign.client_id)
+        );
+        assert_eq!(duty_operation_type(DutyOperationKind::Sign), "sign");
+        assert_eq!(
+            duty_operation_type(DutyOperationKind::UploadEvidence),
+            "upload_evidence"
+        );
+    }
+
+    #[test]
+    fn fence_codes_map_to_terminal_or_paused_gateway_classes() {
+        let cases = [
+            (
+                "GENERATION_CLOSED",
+                edp_core::DutyFailureClass::GenerationClosed,
+            ),
+            (
+                "GENERATION_REQUIRED",
+                edp_core::DutyFailureClass::GenerationRequired,
+            ),
+            (
+                "GENERATION_CAPABILITY_INVALID",
+                edp_core::DutyFailureClass::GenerationCapabilityInvalid,
+            ),
+            (
+                "IDEMPOTENCY_CONFLICT",
+                edp_core::DutyFailureClass::IdempotencyConflict,
+            ),
+            (
+                "MAINTENANCE_MODE",
+                edp_core::DutyFailureClass::MaintenanceMode,
+            ),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(
+                gateway_error_for(StatusCode::CONFLICT, code, "reason".into()).failure_class,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn public_class_and_account_profile_payloads_deserialize() {
         let classes: Vec<ClassOption> = serde_json::from_value(serde_json::json!([
             { "id": 12, "name": "10A1" },
@@ -346,5 +800,36 @@ mod tests {
         .unwrap();
         assert_eq!(profile.role, "co_do");
         assert!(!profile.password_changed);
+    }
+
+    #[test]
+    fn duty_operation_adapter_preserves_operation_payload_and_route() {
+        let operation = DutyOperation {
+            id: uuid::Uuid::new_v4(),
+            client_id: uuid::Uuid::new_v4(),
+            owner_class: "12A1".into(),
+            generation: None,
+            kind: DutyOperationKind::AddViolation,
+            sequence: Some(1),
+            created_at: "2026-12-29T00:00:00Z".into(),
+            payload: serde_json::json!({ "rule_id": 7, "quantity": 2, "note": "late" }),
+            attachment_ids: Vec::new(),
+            status: edp_core::DutyQueueStatus::Pending,
+            retry_count: 0,
+            next_attempt_at_ms: 0,
+            last_error: None,
+            failure_class: None,
+            failure_disposition: None,
+            completed_at: None,
+        };
+
+        let (path, payload) = duty_request(&operation).unwrap();
+
+        assert_eq!(
+            path,
+            format!("/duty/offline/sessions/{}/violations", operation.client_id)
+        );
+        assert_eq!(payload["rule_id"], 7);
+        assert_eq!(payload["quantity"], 2);
     }
 }

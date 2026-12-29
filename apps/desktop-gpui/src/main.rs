@@ -1,9 +1,21 @@
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+};
 
 #[cfg(not(windows))]
 use edp_api::MemorySessionStore;
 use edp_api::{ApiClient, ApiError, ClassOption, SessionStore, User};
-use edp_core::{Assignment, ScheduleWeek};
+use edp_application::{
+    DutyOperationStore, DutySyncCoordinator, FileDutyOperationStore, SystemDutySyncClock,
+};
+use edp_core::{
+    Assignment, DutyFailureDisposition, DutyGenerationDisposition, DutyGenerationEnvelope,
+    DutyOperation, DutyQueueStatus, ScheduleWeek,
+};
 use gpui::{
     AnyElement, App, Bounds, Context, Focusable, FontWeight, KeyDownEvent, Render,
     StatefulInteractiveElement, Subscription, Window, WindowBounds, WindowOptions, div, prelude::*,
@@ -116,6 +128,10 @@ enum ButtonAction {
     ChangePassword,
     ChangePin,
     ReloadSchedule,
+    ReconcileDuty,
+    SyncDutyQueue,
+    ConfirmDiscardDuty,
+    CancelDiscardDuty,
     Logout,
 }
 
@@ -146,6 +162,12 @@ struct DesktopApp {
     new_pin: gpui::Entity<InputState>,
     confirm_pin: gpui::Entity<InputState>,
     status: String,
+    duty_sync_status: String,
+    installation_id: String,
+    duty_store: FileDutyOperationStore,
+    duty_operations: Vec<DutyOperation>,
+    duty_generation: Option<DutyGenerationEnvelope>,
+    pending_discard: Option<uuid::Uuid>,
     busy: bool,
 }
 
@@ -246,7 +268,13 @@ impl ListDelegate for ClassListDelegate {
 }
 
 impl DesktopApp {
-    fn new(api: ApiClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        api: ApiClient,
+        installation_id: String,
+        duty_store: FileDutyOperationStore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let class_query = cx.new(|cx| InputState::new(window, cx).placeholder("Chọn lớp"));
         let class_list =
             cx.new(|cx| ListState::new(ClassListDelegate::new(class_query.clone()), window, cx));
@@ -356,6 +384,12 @@ impl DesktopApp {
                     .masked(true)
             }),
             status: "Đang kiểm tra phiên đăng nhập...".into(),
+            duty_sync_status: String::new(),
+            installation_id,
+            duty_store,
+            duty_operations: Vec::new(),
+            duty_generation: None,
+            pending_discard: None,
             busy: true,
         }
     }
@@ -674,8 +708,44 @@ impl DesktopApp {
         self.status = "Đang tải lịch trực...".into();
         cx.notify();
         let api = self.api.clone();
+        let duty_store = self.duty_store.clone();
+        let check_duty = self.user.as_ref().is_some_and(|user| user.role == "co_do");
+        let installation_id = self.installation_id.clone();
         cx.spawn(async move |this, cx| {
             let result = api.schedule().await;
+            let duty_status = if check_duty {
+                Some(async {
+                    let bootstrap = api.duty_bootstrap(&installation_id).await?;
+                    if bootstrap.installation_id != installation_id {
+                        return Err(ApiError::Runtime(
+                            "Bootstrap Phiếu trực trả về mã cài đặt khác thiết bị này.".into(),
+                        ));
+                    }
+                    let coordinator = DutySyncCoordinator::new(
+                        duty_store.clone(),
+                        api,
+                        SystemDutySyncClock,
+                    );
+                    let outcome = coordinator
+                        .sync_due_operations()
+                        .await
+                        .map_err(|error| ApiError::Runtime(error.to_string()))?;
+                    let operations = duty_store
+                        .load_operations()
+                        .await
+                        .map_err(ApiError::Runtime)?;
+                    let generation = DutyGenerationEnvelope {
+                        school_year_id: bootstrap.school_year_id,
+                        generation: bootstrap.generation,
+                        generation_capability: bootstrap.generation_capability,
+                        installation_id: bootstrap.installation_id,
+                    };
+                    Ok::<_, ApiError>((generation, outcome, operations))
+                }
+                .await)
+            } else {
+                None
+            };
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
                 match result {
@@ -689,8 +759,171 @@ impl DesktopApp {
                         view.weeks = weeks;
                         view.week_select_synced = false;
                         view.status.clear();
+                        view.duty_sync_status = match duty_status {
+                            Some(Ok((generation, outcome, operations))) => {
+                                view.duty_generation = Some(generation.clone());
+                                view.duty_operations = operations;
+                                format!(
+                                "Đồng bộ Phiếu trực · năm học {} · generation {} · hoàn tất {} · cần xử lý {}",
+                                generation.school_year_id,
+                                generation.generation,
+                                outcome.completed,
+                                outcome.permanently_failed + outcome.quarantined + outcome.paused
+                                )
+                            }
+                            Some(Err(ApiError::Server {
+                                code: Some(code),
+                                message,
+                                ..
+                            })) if code == "MAINTENANCE_MODE" => {
+                                format!("Đồng bộ Phiếu trực tạm dừng do bảo trì · {message}")
+                            }
+                            Some(Err(error)) => {
+                                format!(
+                                    "Đồng bộ Phiếu trực chưa khả dụng: {}",
+                                    error_message(error)
+                                )
+                            }
+                            None => String::new(),
+                        };
                     }
                     Err(error) => view.status = error_message(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reconcile_duty(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.user.as_ref().is_some_and(|user| user.role == "co_do") {
+            return;
+        }
+        self.busy = true;
+        self.duty_sync_status = "Đang kiểm tra generation và capability hiện tại...".into();
+        cx.notify();
+        let api = self.api.clone();
+        let installation_id = self.installation_id.clone();
+        let store = self.duty_store.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let bootstrap = api.duty_bootstrap(&installation_id).await?;
+                if bootstrap.installation_id != installation_id {
+                    return Err(ApiError::Runtime(
+                        "Bootstrap Phiếu trực trả về mã cài đặt khác thiết bị này.".into(),
+                    ));
+                }
+                let operations = store
+                    .load_operations()
+                    .await
+                    .map_err(ApiError::Runtime)?;
+                let generation = DutyGenerationEnvelope {
+                    school_year_id: bootstrap.school_year_id,
+                    generation: bootstrap.generation,
+                    generation_capability: bootstrap.generation_capability,
+                    installation_id: bootstrap.installation_id,
+                };
+                Ok::<_, ApiError>((generation, operations))
+            }
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                match result {
+                    Ok((generation, operations)) => {
+                        view.duty_generation = Some(generation.clone());
+                        view.duty_operations = operations;
+                        view.duty_sync_status = format!(
+                            "Đã đối soát · năm học {} · generation {} · capability hiện tại đã được kiểm tra",
+                            generation.school_year_id, generation.generation
+                        );
+                    }
+                    Err(error) => {
+                        view.duty_sync_status = format!(
+                            "Không đối soát được queue Phiếu trực: {}",
+                            error_message(error)
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn discard_quarantined_duty(&mut self, cx: &mut Context<Self>) {
+        let Some(operation_id) = self.pending_discard else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.duty_sync_status = "Đang xóa operation đã được xác nhận...".into();
+        cx.notify();
+        let store = self.duty_store.clone();
+        cx.spawn(async move |this, cx| {
+            let result = match store.discard_quarantined_operation(operation_id) {
+                Ok(()) => store.load_operations().await,
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                view.pending_discard = None;
+                match result {
+                    Ok(operations) => {
+                        view.duty_operations = operations;
+                        view.duty_sync_status = format!(
+                            "Đã xóa operation cách ly {}. Các operation còn lại giữ nguyên ID và thứ tự.",
+                            operation_id
+                        );
+                    }
+                    Err(error) => {
+                        view.duty_sync_status = format!("Không xóa được operation: {error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_duty_queue(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !self.user.as_ref().is_some_and(|user| user.role == "co_do") {
+            return;
+        }
+        self.busy = true;
+        self.duty_sync_status = "Đang đồng bộ queue Phiếu trực...".into();
+        cx.notify();
+        let store = self.duty_store.clone();
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = async {
+                let coordinator =
+                    DutySyncCoordinator::new(store.clone(), api, SystemDutySyncClock);
+                let outcome = coordinator
+                    .sync_due_operations()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let operations = store.load_operations().await?;
+                Ok::<_, String>((outcome, operations))
+            }
+            .await;
+            let _ = this.update(cx, |view, cx| {
+                view.busy = false;
+                match result {
+                    Ok((outcome, operations)) => {
+                        view.duty_operations = operations;
+                        view.duty_sync_status = format!(
+                            "Đồng bộ xong · hoàn tất {} · chờ thử lại {} · thất bại {} · cách ly {}",
+                            outcome.completed,
+                            outcome.retry_scheduled,
+                            outcome.permanently_failed,
+                            outcome.quarantined
+                        );
+                    }
+                    Err(error) => {
+                        view.duty_sync_status = format!("Không đồng bộ được queue: {error}");
+                    }
                 }
                 cx.notify();
             });
@@ -1107,7 +1340,261 @@ impl DesktopApp {
         )
     }
 
+    fn render_duty_queue(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let attention = duty_attention_rows(&self.duty_operations, self.duty_generation.as_ref());
+        let attention_empty = attention.is_empty();
+        let active_generation = self.duty_generation.as_ref();
+        let rows = attention
+            .into_iter()
+            .map(|(operation, blocked_by)| {
+                let disposition = operation.generation_disposition(active_generation);
+                let generation = operation
+                    .generation
+                    .as_ref()
+                    .map(|generation| {
+                        format!(
+                            "Năm học {} · generation {} · capability {} · thiết bị {}",
+                            generation.school_year_id,
+                            generation.generation,
+                            mask_capability(&generation.generation_capability),
+                            generation.installation_id
+                        )
+                    })
+                    .unwrap_or_else(|| "Chưa có generation/capability".into());
+                let reason = operation.last_error.clone().unwrap_or_else(|| {
+                    format!(
+                        "{} · generation {}",
+                        duty_status_label(operation.status),
+                        generation_label(disposition)
+                    )
+                });
+                let blocking = blocked_by
+                    .map(|id| format!("Bị chặn bởi operation {id}"))
+                    .unwrap_or_else(|| "Đang giữ hàng đợi của session này".into());
+                let can_discard = matches!(
+                    operation.status,
+                    DutyQueueStatus::Unknown | DutyQueueStatus::Quarantined
+                ) || matches!(
+                    operation.failure_disposition,
+                    Some(DutyFailureDisposition::Unknown | DutyFailureDisposition::Quarantined)
+                );
+                let discard = if can_discard {
+                    let entity = cx.entity();
+                    let operation_id = operation.id;
+                    Button::new(format!("duty-discard-{operation_id}"))
+                        .label("Đưa vào xác nhận xóa")
+                        .warning()
+                        .xsmall()
+                        .on_click(move |_, _, app| {
+                            entity.update(app, |view, cx| {
+                                view.pending_discard = Some(operation_id);
+                                cx.notify();
+                            });
+                        })
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+                let state_color = if disposition == DutyGenerationDisposition::Current {
+                    ui::tokens::AMBER_TEXT
+                } else {
+                    ui::tokens::ROSE_TEXT
+                };
+
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::PAGE))
+                    .p_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ui::tokens::TEXT))
+                                            .child(format!(
+                                                "{} · {} · {}",
+                                                duty_status_label(operation.status),
+                                                duty_kind_label(operation.kind),
+                                                operation.id
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                                            .child(format!(
+                                                "Session {} · thứ tự {} · {}",
+                                                operation.client_id,
+                                                operation
+                                                    .sequence
+                                                    .map_or("không rõ".into(), |value| value
+                                                        .to_string()),
+                                                blocking
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .rounded_md()
+                                    .bg(if state_color == ui::tokens::AMBER_TEXT {
+                                        rgb(ui::tokens::AMBER_SOFT)
+                                    } else {
+                                        rgb(ui::tokens::ROSE_SOFT)
+                                    })
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(state_color))
+                                    .child(format!(
+                                        "Generation: {}",
+                                        generation_label(disposition)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                            .child(format!("Lý do: {reason}")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ui::tokens::TEXT_MUTED))
+                            .child(generation),
+                    )
+                    .when(can_discard, |row| row.child(discard))
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .border_t_1()
+            .border_color(rgb(ui::tokens::BORDER))
+            .pt_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui::tokens::TEXT))
+                            .child("Queue Phiếu trực cần xử lý"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(command_button(
+                                if self.busy { "Đang kiểm tra..." } else { "Đối soát" },
+                                self.busy,
+                                ButtonAction::ReconcileDuty,
+                                cx,
+                            ))
+                            .child(command_button(
+                                "Đồng bộ",
+                                self.busy,
+                                ButtonAction::SyncDutyQueue,
+                                cx,
+                            )),
+                    ),
+            )
+            .when_some(active_generation, |panel, generation| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(ui::tokens::TEXT_MUTED))
+                        .child(format!(
+                            "Bootstrap hiện tại: năm học {} · generation {}",
+                            generation.school_year_id, generation.generation
+                        )),
+                )
+            })
+            .when(!self.duty_sync_status.is_empty(), |panel| {
+                panel.child(status_banner(&self.duty_sync_status, self.busy))
+            })
+            .when_some(self.pending_discard, |panel, operation_id| {
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .rounded_lg()
+                        .border_1()
+                        .border_color(rgb(ui::tokens::ROSE_TEXT))
+                        .bg(rgb(ui::tokens::ROSE_SOFT))
+                        .p_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(ui::tokens::ROSE_TEXT))
+                                .child(format!(
+                                    "Xóa vĩnh viễn operation {operation_id}? Operation ID này sẽ không được dùng lại."
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                                .child("Các operation còn lại giữ nguyên ID và thứ tự trong session."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(command_button(
+                                    "Xác nhận xóa",
+                                    self.busy,
+                                    ButtonAction::ConfirmDiscardDuty,
+                                    cx,
+                                ))
+                                .child(command_button(
+                                    "Hủy",
+                                    self.busy,
+                                    ButtonAction::CancelDiscardDuty,
+                                    cx,
+                                )),
+                        ),
+                )
+            })
+            .when(attention_empty, |panel| {
+                panel.child(empty_message("Không có operation bị giữ hoặc bị chặn."))
+            })
+            .children(rows)
+            .into_any_element()
+    }
+
     fn render_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let show_duty_queue = self.user.as_ref().is_some_and(|user| user.role == "co_do");
+        let duty_queue_panel = show_duty_queue.then(|| self.render_duty_queue(cx));
         let selected_week = self
             .weeks
             .iter()
@@ -1271,6 +1758,7 @@ impl DesktopApp {
                                             }),
                                     ),
                             )
+                            .when_some(duty_queue_panel, |sidebar, queue| sidebar.child(queue))
                             .child(
                                 div()
                                     .flex_1()
@@ -1380,6 +1868,101 @@ fn role_button(role: LoginRole, selected: bool, cx: &mut Context<DesktopApp>) ->
         .into_any_element()
 }
 
+fn duty_attention_rows(
+    operations: &[DutyOperation],
+    active_generation: Option<&DutyGenerationEnvelope>,
+) -> Vec<(DutyOperation, Option<uuid::Uuid>)> {
+    let mut ordered = operations.to_vec();
+    ordered.sort_by(|left, right| {
+        let sequence_order = match (left.sequence, right.sequence) {
+            (Some(left_sequence), Some(right_sequence)) => left_sequence.cmp(&right_sequence),
+            _ => std::cmp::Ordering::Equal,
+        };
+        sequence_order.then_with(|| left.created_at.cmp(&right.created_at))
+    });
+
+    let mut blockers = HashMap::new();
+    let mut attention = Vec::new();
+    for operation in ordered {
+        if matches!(
+            operation.status,
+            DutyQueueStatus::Completed | DutyQueueStatus::Cancelled
+        ) {
+            continue;
+        }
+        if let Some(blocked_by) = blockers.get(&operation.client_id).copied() {
+            attention.push((operation, Some(blocked_by)));
+            continue;
+        }
+        let needs_attention = matches!(
+            operation.status,
+            DutyQueueStatus::Syncing
+                | DutyQueueStatus::Failed
+                | DutyQueueStatus::Unknown
+                | DutyQueueStatus::Quarantined
+        ) || matches!(
+            operation.failure_disposition,
+            Some(
+                DutyFailureDisposition::Unknown
+                    | DutyFailureDisposition::Quarantined
+                    | DutyFailureDisposition::Paused
+            )
+        ) || matches!(
+            operation.generation_disposition(active_generation),
+            DutyGenerationDisposition::Stale
+                | DutyGenerationDisposition::Unknown
+                | DutyGenerationDisposition::Quarantined
+        );
+        blockers.insert(operation.client_id, operation.id);
+        if needs_attention {
+            attention.push((operation, None));
+        }
+    }
+    attention
+}
+
+fn duty_status_label(status: DutyQueueStatus) -> &'static str {
+    match status {
+        DutyQueueStatus::Pending => "Đang chờ",
+        DutyQueueStatus::Syncing => "Đang đồng bộ",
+        DutyQueueStatus::Completed => "Hoàn tất",
+        DutyQueueStatus::Failed => "Thất bại",
+        DutyQueueStatus::Cancelled => "Đã hủy",
+        DutyQueueStatus::Unknown => "Chưa rõ kết quả",
+        DutyQueueStatus::Quarantined => "Cách ly",
+    }
+}
+
+fn duty_kind_label(kind: edp_core::DutyOperationKind) -> &'static str {
+    match kind {
+        edp_core::DutyOperationKind::CreateSession => "Tạo phiên",
+        edp_core::DutyOperationKind::AddViolation => "Thêm vi phạm",
+        edp_core::DutyOperationKind::UpdateViolation => "Sửa vi phạm",
+        edp_core::DutyOperationKind::DeleteViolation => "Xóa vi phạm",
+        edp_core::DutyOperationKind::UploadEvidence => "Tải ảnh minh chứng",
+        edp_core::DutyOperationKind::DeleteEvidence => "Xóa ảnh minh chứng",
+        edp_core::DutyOperationKind::Sign => "Ký xác nhận",
+    }
+}
+
+fn generation_label(disposition: DutyGenerationDisposition) -> &'static str {
+    match disposition {
+        DutyGenerationDisposition::Current => "đã đối chiếu",
+        DutyGenerationDisposition::Stale => "cũ",
+        DutyGenerationDisposition::Unknown => "chưa rõ",
+        DutyGenerationDisposition::Quarantined => "cách ly",
+    }
+}
+
+fn mask_capability(capability: &str) -> String {
+    let prefix: String = capability.chars().take(8).collect();
+    if capability.chars().count() <= 8 {
+        "đã lưu".into()
+    } else {
+        format!("{prefix}…")
+    }
+}
+
 fn nav_button(
     label: &'static str,
     active: bool,
@@ -1422,6 +2005,13 @@ fn handle_button(
         ButtonAction::ChangePassword => this.change_password(cx),
         ButtonAction::ChangePin => this.change_pin(cx),
         ButtonAction::ReloadSchedule => this.load_schedule(cx),
+        ButtonAction::ReconcileDuty => this.reconcile_duty(cx),
+        ButtonAction::SyncDutyQueue => this.sync_duty_queue(cx),
+        ButtonAction::ConfirmDiscardDuty => this.discard_quarantined_duty(cx),
+        ButtonAction::CancelDiscardDuty => {
+            this.pending_discard = None;
+            cx.notify();
+        }
         ButtonAction::Logout => this.logout(cx),
     }
 }
@@ -1545,6 +2135,64 @@ fn error_message(error: ApiError) -> String {
     }
 }
 
+fn desktop_config_dir() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let root = std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .map(PathBuf::from)
+        .ok_or_else(|| "APPDATA and LOCALAPPDATA are not set".to_owned())?;
+
+    #[cfg(not(windows))]
+    let root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+        .ok_or_else(|| "XDG_CONFIG_HOME and HOME are not set".to_owned())?;
+
+    Ok(root.join("edp-desktop"))
+}
+
+fn load_or_create_installation_id(config_dir: &std::path::Path) -> Result<String, String> {
+    let path = config_dir.join("installation-id");
+    match fs::read_to_string(&path) {
+        Ok(value) => {
+            let value = value.trim();
+            uuid::Uuid::parse_str(value).map_err(|error| error.to_string())?;
+            return Ok(value.to_owned());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+
+    fs::create_dir_all(config_dir).map_err(|error| error.to_string())?;
+    let installation_id = uuid::Uuid::new_v4().to_string();
+    let temporary = config_dir.join(format!("installation-id.{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    file.write_all(installation_id.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|error| error.to_string())?;
+    match fs::hard_link(&temporary, &path) {
+        Ok(()) => {
+            let _ = fs::remove_file(temporary);
+            Ok(installation_id)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(temporary);
+            let value = fs::read_to_string(path).map_err(|error| error.to_string())?;
+            let value = value.trim();
+            uuid::Uuid::parse_str(value).map_err(|error| error.to_string())?;
+            Ok(value.to_owned())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(temporary);
+            Err(error.to_string())
+        }
+    }
+}
+
 fn main() {
     let base_url =
         std::env::var("EDP_API_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:3000/api".into());
@@ -1552,7 +2200,13 @@ fn main() {
     let sessions: Arc<dyn SessionStore> = Arc::new(DesktopSessionStore);
     #[cfg(not(windows))]
     let sessions: Arc<dyn SessionStore> = Arc::new(MemorySessionStore::default());
-    let api = ApiClient::new(&base_url, sessions).expect("EDP_API_BASE_URL must be an HTTP(S) URL");
+    let config_dir = desktop_config_dir().expect("desktop config directory is unavailable");
+    let installation_id = load_or_create_installation_id(&config_dir)
+        .expect("could not load or create desktop installation ID");
+    let duty_store = FileDutyOperationStore::new(config_dir.join("duty-operations.json"));
+    let api = ApiClient::new(&base_url, sessions)
+        .expect("EDP_API_BASE_URL must be an HTTP(S) URL")
+        .with_duty_attachment_store(Arc::new(duty_store.clone()));
     application()
         .with_assets(ui::DesktopAssets)
         .run(move |cx: &mut App| {
@@ -1564,6 +2218,8 @@ fn main() {
                 cx,
             );
             let api = api.clone();
+            let installation_id = installation_id.clone();
+            let duty_store = duty_store.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1574,7 +2230,8 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view = cx.new(|cx| DesktopApp::new(api, window, cx));
+                    let view =
+                        cx.new(|cx| DesktopApp::new(api, installation_id, duty_store, window, cx));
                     view.update(cx, |view, cx| view.restore_session(cx));
                     view
                 },
@@ -1616,5 +2273,57 @@ mod tests {
             .map(|assignment| assignment.red_class)
             .collect();
         assert_eq!(classes, ["10A2", "10A10"]);
+    }
+
+    #[test]
+    fn installation_id_is_stable_across_loads() {
+        let config_dir =
+            std::env::temp_dir().join(format!("edp-installation-id-{}", uuid::Uuid::new_v4()));
+        let first = load_or_create_installation_id(&config_dir).unwrap();
+        let second = load_or_create_installation_id(&config_dir).unwrap();
+
+        assert_eq!(first, second);
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        let _ = fs::remove_dir_all(config_dir);
+    }
+
+    #[test]
+    fn quarantined_head_is_shown_and_later_session_work_is_marked_blocked() {
+        let session_id = uuid::Uuid::new_v4();
+        let mut head = queue_operation(session_id, 1, DutyQueueStatus::Quarantined);
+        head.generation = None;
+        let head_id = head.id;
+        let later = queue_operation(session_id, 2, DutyQueueStatus::Pending);
+
+        let rows = duty_attention_rows(&[later.clone(), head.clone()], None);
+
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], (head, None));
+        assert_eq!(rows[1], (later, Some(head_id)));
+    }
+
+    fn queue_operation(
+        client_id: uuid::Uuid,
+        sequence: u64,
+        status: DutyQueueStatus,
+    ) -> DutyOperation {
+        DutyOperation {
+            id: uuid::Uuid::new_v4(),
+            client_id,
+            owner_class: "12A1".into(),
+            generation: None,
+            kind: edp_core::DutyOperationKind::AddViolation,
+            sequence: Some(sequence),
+            created_at: format!("2026-12-29T00:00:{sequence:02}Z"),
+            payload: serde_json::Value::Null,
+            attachment_ids: Vec::new(),
+            status,
+            retry_count: 0,
+            next_attempt_at_ms: 0,
+            last_error: None,
+            failure_class: None,
+            failure_disposition: None,
+            completed_at: None,
+        }
     }
 }

@@ -8,9 +8,14 @@ rust-version.workspace = true
 [dependencies]
 edp-api.workspace = true
 edp-core.workspace = true
+edp-application.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }

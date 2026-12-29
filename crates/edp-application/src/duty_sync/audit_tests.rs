@@ -5,7 +5,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use edp_core::{DutyOperation, DutyOperationKind, DutyQueueStatus};
+use edp_core::{DutyGenerationEnvelope, DutyOperation, DutyOperationKind, DutyQueueStatus};
 use uuid::Uuid;
 
 use super::*;
@@ -212,6 +212,12 @@ fn operation(client_id: Uuid, sequence: u64, due_at: u64) -> DutyOperation {
         id: Uuid::new_v4(),
         client_id,
         owner_class: "12A1".into(),
+        generation: Some(DutyGenerationEnvelope {
+            school_year_id: 4,
+            generation: 1,
+            generation_capability: "cap".into(),
+            installation_id: "install".into(),
+        }),
         kind: DutyOperationKind::AddViolation,
         sequence: Some(sequence),
         created_at: format!("{sequence:020}"),
@@ -221,6 +227,8 @@ fn operation(client_id: Uuid, sequence: u64, due_at: u64) -> DutyOperation {
         retry_count: 0,
         next_attempt_at_ms: due_at,
         last_error: None,
+        failure_class: None,
+        failure_disposition: None,
         completed_at: None,
     }
 }
@@ -261,7 +269,7 @@ fn empty_queue_returns_empty_summary_without_gateway_calls() {
 
     assert_eq!(outcome, DutySyncOutcome::default());
     assert!(gateway.calls.lock().unwrap().is_empty());
-    assert_eq!(store.counts().0, 1);
+    assert_eq!(store.counts().0, 2);
 }
 
 #[test]
@@ -509,7 +517,7 @@ fn reload_after_each_operation_observes_queue_changes_and_avoids_stale_batch_sen
     assert_eq!(gateway.calls.lock().unwrap().as_slice(), &[first_id]);
     assert_eq!(
         store.counts().0,
-        2,
+        3,
         "reload sees the cancellation before a second send"
     );
     assert_eq!(
@@ -561,7 +569,7 @@ fn completed_operations_are_reloaded_before_next_operation_and_summary_matches_r
         gateway.calls.lock().unwrap().as_slice(),
         &[first_id, second_id]
     );
-    assert_eq!(store.counts().0, 3);
+    assert_eq!(store.counts().0, 4);
     assert_eq!(outcome.attempted, outcome.operations.len());
     assert_eq!(outcome.completed, 2);
     assert_eq!(outcome.retry_scheduled, 0);
