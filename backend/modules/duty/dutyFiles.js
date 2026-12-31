@@ -11,20 +11,6 @@ const DUTY_EVIDENCE_TYPES = new Map([
   ["image/png", "png"],
   ["image/webp", "webp"],
 ])
-const { configuredRoots, inspectFile, registerInspectedFile, enqueueOwnerDeletion } = require("../school-year-lifecycle/fileRegistry")
-const DUTY_FILE_ROOTS = configuredRoots()
-
-async function inspectDutyFile(filePath) {
-  return inspectFile(DUTY_FILE_ROOTS, "assets", filePath)
-}
-
-async function registerDutyFile(client, inspected, ownerKind, ownerId, generation) {
-  return registerInspectedFile(client, inspected, { kind: ownerKind, id: ownerId }, generation)
-}
-
-async function enqueueDutyFileDeletion(client, ownerKind, ownerId) {
-  return enqueueOwnerDeletion(client, ownerKind, ownerId)
-}
 
 function sanitizeDutyEvidenceFileName(value) {
   return String(value || "minh-chung")
@@ -53,10 +39,6 @@ module.exports = {
   DUTY_EVIDENCE_MAX_BYTES,
   DUTY_EVIDENCE_TYPES,
   DUTY_SIGNATURE_DIRECTORY,
-  DUTY_FILE_ROOTS,
-  enqueueDutyFileDeletion,
-  inspectDutyFile,
-  registerDutyFile,
   sanitizeDutyEvidenceFileName,
   writeDutyImage,
 }

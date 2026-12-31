@@ -1,5 +1,4 @@
 const { pool } = require("../../config/database")
-const { loadCurrentScoringRules } = require("../school-year-lifecycle/scoringSnapshot")
 const { effectiveViolationQuantitySql, getWeekScores } = require("../../utils/absenceEvidenceScoring")
 
 const WEEKLY_SUMMARY_TASK = "weekly-summary"
@@ -483,7 +482,7 @@ async function buildPreviousWeekComparison(week, className) {
 }
 
 async function buildWeeklySummaryContext({ weekId, classId, className }) {
-  const [classResult, weekResult, scoringRules, baseScoreResult] = await Promise.all([
+  const [classResult, weekResult, rulesResult, baseScoreResult] = await Promise.all([
     pool.query(`SELECT id, name, grade, is_active FROM classes WHERE id = $1 AND name = $2 AND is_active = 1 LIMIT 1`, [classId, className]),
     pool.query(
       `
@@ -508,7 +507,7 @@ async function buildWeeklySummaryContext({ weekId, classId, className }) {
       `,
       [weekId],
     ),
-    loadCurrentScoringRules(pool),
+    pool.query(`SELECT id, category, name, score_delta FROM rules ORDER BY category ASC, id ASC`),
     pool.query(`SELECT setting_value FROM system_settings WHERE setting_key = 'base_score' LIMIT 1`),
   ])
 
@@ -596,7 +595,7 @@ async function buildWeeklySummaryContext({ weekId, classId, className }) {
       rejected: weekData.absenceEvidences.filter((item) => item.status === "rejected").length,
       students: weekData.absenceEvidences.map(({ studentName, startDate, endDate, note, status, reviewReason, approvedExemptionCount }) => ({ studentName, startDate, endDate, note, status, reviewReason, approvedExemptionCount })),
     },
-    rulesUsed: scoringRules.filter((rule) => usedRuleIds.has(asNumber(rule.id))).map((rule) => ({
+    rulesUsed: rulesResult.rows.filter((rule) => usedRuleIds.has(asNumber(rule.id))).map((rule) => ({
       category: rule.category || "Chưa phân loại",
       name: rule.name,
       scoreDelta: asNumber(rule.score_delta),

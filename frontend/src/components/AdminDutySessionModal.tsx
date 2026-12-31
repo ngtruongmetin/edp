@@ -5,8 +5,7 @@ import DutyEvidencePanel from "./DutyEvidencePanel"
 import RuleSelector, { type RuleType } from "./RuleSelector"
 import SignatureDisplay from "./SignatureDisplay"
 import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from "../utils/dutyFormat"
-import { violationQuantityLabel } from "../utils/dutyViolations"
-import { dutyTotalScore } from "../dutyCore"
+import { effectiveViolationScore, totalDutyScore, violationQuantityLabel } from "../utils/dutyViolations"
 
 type Props = {
   sessionId: number
@@ -125,8 +124,9 @@ export default function AdminDutySessionModal({ sessionId, onClose, onSessionCha
 
   const violations = detail?.violations || []
   const selectedRule = rules.find((rule) => rule.id === newRule)
+  const violationScore = violations.reduce((total: number, violation: any) => total + effectiveViolationScore(violation), 0)
   const bonus = Number(detail?.session?.bonus_points || 0)
-  const totalScore = dutyTotalScore(violations, bonus)
+  const totalScore = totalDutyScore(violationScore, bonus)
 
   const canClose = !signing && !saving
 

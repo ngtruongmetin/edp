@@ -24,7 +24,6 @@ import AdminTimetable from "./pages/admin/AdminTimetable"
 import AdminSystemSettings from "./pages/admin/AdminSystemSettings"
 import AdminAbsenceEvidences from "./pages/admin/AdminAbsenceEvidences"
 import AdminViolationStatistics from "./pages/admin/AdminViolationStatistics"
-import AdminSchoolYearLifecycle from "./pages/admin/AdminSchoolYearLifecycle"
 
 import CodoDashboard from "./pages/co_do/CodoDashboard"
 import CodoLayout from "./pages/co_do/CodoLayout"
@@ -92,7 +91,6 @@ export default function App(){
           <Route path="system-settings" element={<AdminSystemSettings/>}/>
           <Route path="absence-evidences" element={<AdminAbsenceEvidences/>}/>
           <Route path="violation-statistics" element={<AdminViolationStatistics/>}/>
-          <Route path="school-year-lifecycle" element={<AdminSchoolYearLifecycle/>}/>
           {/* mọi route admin sai */}
           <Route path="*" element={<NotFound/>}/>
         </Route>

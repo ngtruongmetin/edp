@@ -6,12 +6,8 @@ const db = require("../../db")
 const { isForeignKeyError, mapDatabaseError } = require("../../utils/dbp")
 const requireLogin = require("../../middleware/requireLogin")
 const requireRole = require("../../middleware/requireRole")
-const { pool } = require("../../config/database")
-const { loadCurrentScoringRules } = require("../school-year-lifecycle/scoringSnapshot")
-const { generationFenceRequestContext } = require("../../utils/schoolYearGenerationFence")
 
 const router = express.Router()
-router.use(generationFenceRequestContext)
 
 const REQUIRED_HEADERS = ["Category", "Rule", "Point"]
 const RULE_CODE_HEADER = "Code"
@@ -169,13 +165,23 @@ function parseImportWorkbook(fileData) {
 router.get(
   "/",
   requireLogin,
-  async (req, res) => {
-    try {
-      const rows = await loadCurrentScoringRules(pool)
-      res.json(rows)
-    } catch (error) {
-      res.status(error.status || 503).json({ error: error.code || "SCORING_UNAVAILABLE", message: error.message })
-    }
+  (req, res) => {
+    db.all(
+      `
+        SELECT id, rule_code, category, name, score_delta, is_active
+        FROM rules
+        WHERE is_active = 1
+        ORDER BY category, id
+      `,
+      [],
+      (err, rows) => {
+        if (err) {
+          return res.status(500).json({ error: err.message })
+        }
+
+        res.json(rows)
+      },
+    )
   },
 )
 

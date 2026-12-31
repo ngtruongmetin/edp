@@ -5,7 +5,7 @@ import type {
 } from "./types"
 
 const DB_NAME = "edp-duty-offline"
-const DB_VERSION = 3
+const DB_VERSION = 2
 const SESSION_STORE = "sessions"
 const OPERATION_STORE = "operations"
 const ATTACHMENT_STORE = "attachments"
@@ -37,9 +37,8 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
 function openDutyDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION)
-    request.onupgradeneeded = (event) => {
+    request.onupgradeneeded = () => {
       const db = request.result
-      const oldVersion = (event as IDBVersionChangeEvent).oldVersion
       if (!db.objectStoreNames.contains(SESSION_STORE)) {
         const store = db.createObjectStore(SESSION_STORE, { keyPath: "clientId" })
         store.createIndex("ownerClass", "ownerClass")
@@ -59,25 +58,6 @@ function openDutyDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(METADATA_STORE)) db.createObjectStore(METADATA_STORE)
       if (db.objectStoreNames.contains(LEGACY_PIN_GRANT_STORE)) db.deleteObjectStore(LEGACY_PIN_GRANT_STORE)
-      if (oldVersion < 3 && db.objectStoreNames.contains(OPERATION_STORE)) {
-        const cursorRequest = request.transaction?.objectStore(OPERATION_STORE).openCursor()
-        if (cursorRequest) {
-          cursorRequest.onsuccess = () => {
-            const cursor = cursorRequest.result
-            if (!cursor) return
-            const operation = cursor.value as DutyOfflineOperation
-            if (operation.status === "failed" && !operation.failureDisposition) {
-              cursor.update({
-                ...operation,
-                status: "unknown",
-                failureClass: "unknown",
-                failureDisposition: "unknown",
-              })
-            }
-            cursor.continue()
-          }
-        }
-      }
     }
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
@@ -146,13 +126,6 @@ export class OfflineStorage {
     return accessStore(OPERATION_STORE, "readonly", async (store) =>
       (await requestResult(store.get(id))) as DutyOfflineOperation | undefined,
     )
-  }
-
-  async deleteOperation(id: string) {
-    await accessStore(OPERATION_STORE, "readwrite", async (store) => {
-      await requestResult(store.delete(id))
-    })
-    notifyChanged()
   }
 
   async listOperations(ownerClass: string, includeCompleted = false) {

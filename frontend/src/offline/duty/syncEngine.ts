@@ -1,9 +1,8 @@
+import axios from "axios"
 import { api } from "../../api/api"
 import { DUTY_STORAGE_CHANGED_EVENT, dutyStorage } from "./storage"
 import type { DutyOfflineOperation, DutySyncStatus, OfflineDutySession } from "./types"
 import { NetworkMonitor } from "./networkMonitor"
-import { getDutyRepository, generationHeaders } from "./repository"
-import { classifyDutyFailure, isExplicitlyRetryable, operationDisposition } from "./queueDisposition"
 
 type StatusListener = (status: DutySyncStatus) => void
 
@@ -89,65 +88,8 @@ export class DutySyncEngine {
     this.clearRetryTimer()
 
     try {
-      try {
-        await this.repository().syncOfflineData()
-      } catch (error) {
-        const failure = classifyDutyFailure(error)
-        if (failure.disposition === "quarantined") {
-          const queued = await dutyStorage.listOperations(this.ownerClass, true)
-          const sessions = await this.repository().listSessions()
-          for (const session of sessions) await dutyStorage.putSession({ ...session, generationDisposition: "unknown" })
-          await this.repository().quarantineOperations(queued, failure.failureClass, failure.message)
-        }
-        this.setStatus({
-          isOnline: navigator.onLine,
-          phase: failure.failureClass === "maintenance_mode" ? "maintenance" : failure.disposition === "quarantined" ? "stale" : "error",
-          lastError: failure.message,
-          failureClass: failure.failureClass,
-          failureDisposition: failure.disposition,
-        })
-        if (failure.disposition === "retryable") this.scheduleRetry(BASE_RETRY_MS)
-        return
-      }
-      const generationContext = await this.repository().getGenerationContext()
       let operations = await dutyStorage.listOperations(this.ownerClass)
       operations = await this.reconcileCompletedOperations(operations)
-      const sessions = await this.repository().listSessions()
-      const unresolvedSessions = sessions.filter((item) => {
-        const hasContext = item.school_year_id != null && item.generation != null && item.generation_capability && item.installation_id
-        const stale = generationContext && (item.school_year_id !== generationContext.school_year_id || item.generation !== generationContext.generation || item.installation_id !== generationContext.installation_id)
-        return item.generationDisposition === "unknown" || item.generationDisposition === "quarantined" || !hasContext || Boolean(stale)
-      })
-      if (unresolvedSessions.length) {
-        const stale = unresolvedSessions.some((item) => generationContext && item.school_year_id != null && item.generation != null && (
-          item.school_year_id !== generationContext.school_year_id ||
-          item.generation !== generationContext.generation ||
-          item.installation_id !== generationContext.installation_id
-        ))
-        for (const session of unresolvedSessions) {
-          await dutyStorage.putSession({ ...session, generationDisposition: stale ? "quarantined" : "unknown" })
-        }
-        const legacyIds = new Set(unresolvedSessions.map((item) => item.clientId))
-        const affected = operations.filter((item) => legacyIds.has(item.clientId))
-        await this.repository().quarantineOperations(affected, stale ? "generation_closed" : "unknown", "Session cục bộ không thuộc generation đang hoạt động.")
-        this.setStatus({ isOnline: navigator.onLine, phase: stale ? "stale" : "quarantined", pending: unresolvedSessions.length, pendingOperations: affected.length, lastError: "Có session cục bộ không thuộc generation đang hoạt động. Hãy đối soát hoặc xóa rõ ràng.", failureClass: stale ? "generation_closed" : "unknown", failureDisposition: stale ? "quarantined" : "unknown", generation: generationContext?.generation })
-        return
-      }
-      const stale = operations.filter((item) => operationDisposition(item, generationContext || undefined) === "stale")
-      if (stale.length) {
-        await this.repository().quarantineOperations(stale, "generation_closed", "Hàng đợi thuộc generation cũ. Hãy loại bỏ hàng đợi đã cách ly và tải bootstrap mới.")
-        this.setStatus({ isOnline: navigator.onLine, phase: "stale", pending: stale.length, pendingOperations: stale.length, lastError: "Hàng đợi thuộc generation cũ và đã được cách ly.", failureClass: "generation_closed", failureDisposition: "quarantined", generation: generationContext?.generation })
-        return
-      }
-      const unknown = operations.filter((item) => operationDisposition(item, generationContext || undefined) === "unknown")
-      if (unknown.length) {
-        for (const item of unknown) {
-          if (item.status === "unknown") continue
-          await dutyStorage.putOperation({ ...item, status: "unknown", failureClass: "unknown", failureDisposition: "unknown", lastError: "Legacy queue record has no verified generation or disposition." })
-        }
-        this.setStatus({ isOnline: navigator.onLine, phase: "quarantined", pending: unknown.length, pendingOperations: unknown.length, lastError: "Một số thao tác cũ chưa có generation xác minh. Hãy đối soát hoặc loại bỏ rõ ràng.", failureClass: "unknown", failureDisposition: "unknown", generation: generationContext?.generation })
-        return
-      }
       if (!operations.length) {
         this.setStatus({ isOnline: true, phase: "synced", pending: 0, pendingOperations: 0, total: 0, completed: 0, lastError: undefined })
         return
@@ -159,12 +101,11 @@ export class DutySyncEngine {
       while (!this.stopped && navigator.onLine) {
         operations = await dutyStorage.listOperations(this.ownerClass)
         const seenSessions = new Set<string>()
-        const syncable: DutyOfflineOperation[] = []
-        for (const item of operations) {
-          if (seenSessions.has(item.clientId)) continue
+        const syncable = operations.filter((item) => {
+          if (seenSessions.has(item.clientId)) return false
           seenSessions.add(item.clientId)
-          if (item.status === "pending" || item.status === "syncing") syncable.push(item)
-        }
+          return item.status === "pending" || item.status === "syncing"
+        })
         const next = syncable.find((item) => item.nextAttemptAt <= Date.now())
         if (!next) {
           if (syncable.length) {
@@ -185,32 +126,20 @@ export class DutySyncEngine {
         } catch (error) {
           const retryCount = next.retryCount + 1
           const delay = Math.min(MAX_RETRY_MS, BASE_RETRY_MS * 2 ** Math.min(retryCount - 1, 8))
-          const failure = classifyDutyFailure(error)
-          const message = failure.message
-          if (failure.disposition === "quarantined") {
-            if (failure.failureClass === "generation_closed") {
-              const all = await dutyStorage.listOperations(this.ownerClass, true)
-              await this.repository().quarantineOperations(all.filter((item) => item.generation === next.generation), failure.failureClass, message)
-            } else {
-              await dutyStorage.putOperation({ ...next, status: "quarantined", failureClass: failure.failureClass, failureDisposition: failure.disposition, retryCount, nextAttemptAt: Number.MAX_SAFE_INTEGER, lastError: message })
-            }
-            this.setStatus({ isOnline: navigator.onLine, phase: failure.failureClass === "generation_closed" ? "stale" : "quarantined", lastError: message, failureClass: failure.failureClass, failureDisposition: failure.disposition })
-            break
-          }
+          const serverMessage = axios.isAxiosError(error) && typeof error.response?.data?.error === "string" ? error.response.data.error : null
+          const message = serverMessage || (error instanceof Error ? error.message : "Không thể đồng bộ.")
+          const responseStatus = axios.isAxiosError(error) ? error.response?.status : undefined
+          const permanent = responseStatus != null && responseStatus >= 400 && responseStatus < 500 && responseStatus !== 408 && responseStatus !== 429
           await dutyStorage.putOperation({
             ...next,
-            status: failure.disposition === "retryable" ? "pending" : "failed",
+            status: permanent ? "failed" : "pending",
             retryCount,
-            nextAttemptAt: failure.disposition === "retryable" ? Date.now() + delay : Number.MAX_SAFE_INTEGER,
+            nextAttemptAt: permanent ? Number.MAX_SAFE_INTEGER : Date.now() + delay,
             lastError: message,
-            failureClass: failure.failureClass,
-            failureDisposition: failure.disposition,
           })
-          const paused = failure.disposition === "paused"
-          const terminal = failure.disposition === "terminal"
-          this.setStatus({ isOnline: navigator.onLine, phase: paused ? "maintenance" : "error", lastError: message, failureClass: failure.failureClass, failureDisposition: failure.disposition })
-          if (terminal) continue
-          if (!paused) this.scheduleRetry(delay)
+          this.setStatus({ isOnline: navigator.onLine, phase: "error", lastError: message })
+          if (permanent) continue
+          this.scheduleRetry(delay)
           break
         }
       }
@@ -222,26 +151,16 @@ export class DutySyncEngine {
 
   async retryFailed() {
     const operations = await dutyStorage.listOperations(this.ownerClass)
-    for (const item of operations.filter((operation) => operation.status === "failed" && isExplicitlyRetryable(operation))) {
-      await dutyStorage.putOperation({ ...item, status: "pending", nextAttemptAt: 0, lastError: undefined, failureClass: undefined, failureDisposition: undefined })
+    for (const item of operations.filter((operation) => operation.status === "failed")) {
+      await dutyStorage.putOperation({ ...item, status: "pending", nextAttemptAt: 0, lastError: undefined })
     }
     await this.sync()
-  }
-
-  async discardQuarantinedQueue() {
-    await this.repository().discardQuarantinedQueue()
-    this.setStatus({ isOnline: navigator.onLine, phase: "idle", lastError: undefined, failureClass: undefined, failureDisposition: undefined })
-    await this.sync()
-  }
-
-  private repository() {
-    return getDutyRepository(this.ownerClass)
   }
 
   private async execute(operation: DutyOfflineOperation) {
     const session = await dutyStorage.getSession(operation.clientId)
     if (!session) throw new Error("Phiếu trực cục bộ không còn tồn tại.")
-    const config = this.operationConfig(operation)
+
     switch (operation.kind) {
       case "create_session":
         await this.createSession(session, operation)
@@ -253,29 +172,18 @@ export class DutySyncEngine {
         await this.updateViolation(session, operation)
         return
       case "delete_violation":
-        await api.post(`/duty/offline/sessions/${session.clientId}/violations/delete`, { operation_id: operation.id, ...operation.payload }, config)
+        await api.post(`/duty/offline/sessions/${session.clientId}/violations/delete`, { operation_id: operation.id, ...operation.payload })
         return
       case "upload_evidence":
         await this.uploadEvidence(session, operation)
         return
       case "delete_evidence":
-        await api.post(`/duty/offline/sessions/${session.clientId}/evidences/delete`, { operation_id: operation.id, ...operation.payload }, config)
+        await api.post(`/duty/offline/sessions/${session.clientId}/evidences/delete`, { operation_id: operation.id, ...operation.payload })
         return
       case "sign":
         await this.sign(session, operation)
         return
     }
-  }
-
-  private operationConfig(operation: DutyOfflineOperation) {
-    const headers = generationHeaders({
-      school_year_id: Number(operation.school_year_id),
-      generation: Number(operation.generation),
-      generation_capability: String(operation.generation_capability || ""),
-      installation_id: String(operation.installation_id || ""),
-    })
-    if (!headers) throw new Error("OFFLINE_GENERATION_UNAVAILABLE")
-    return { headers }
   }
 
   private async reconcileCompletedOperations(operations: DutyOfflineOperation[]) {
@@ -319,7 +227,7 @@ export class DutySyncEngine {
   }
 
   private async createSession(session: OfflineDutySession, operation: DutyOfflineOperation) {
-    const response = await api.post("/duty/offline/sessions", { ...operation.payload, duty_class: session.dutyClass }, this.operationConfig(operation))
+    const response = await api.post("/duty/offline/sessions", { ...operation.payload, duty_class: session.dutyClass })
     const current = await dutyStorage.getSession(session.clientId)
     if (!current) return
     await dutyStorage.putSession({
@@ -330,7 +238,7 @@ export class DutySyncEngine {
   }
 
   private async addViolation(session: OfflineDutySession, operation: DutyOfflineOperation) {
-    const response = await api.post(`/duty/offline/sessions/${session.clientId}/violations`, { operation_id: operation.id, ...operation.payload }, this.operationConfig(operation))
+    const response = await api.post(`/duty/offline/sessions/${session.clientId}/violations`, { operation_id: operation.id, ...operation.payload })
     const violationClientId = String(operation.payload.violation_client_id || "")
     const current = await dutyStorage.getSession(session.clientId)
     if (!current) return
@@ -342,7 +250,7 @@ export class DutySyncEngine {
   }
 
   private async updateViolation(session: OfflineDutySession, operation: DutyOfflineOperation) {
-    const response = await api.post(`/duty/offline/sessions/${session.clientId}/violations/update`, { operation_id: operation.id, ...operation.payload }, this.operationConfig(operation))
+    const response = await api.post(`/duty/offline/sessions/${session.clientId}/violations/update`, { operation_id: operation.id, ...operation.payload })
     const violationClientId = String(operation.payload.violation_client_id || "")
     const current = await dutyStorage.getSession(session.clientId)
     if (!current || !violationClientId) return
@@ -361,7 +269,7 @@ export class DutySyncEngine {
     const form = new FormData()
     form.append("operation_id", operation.id)
     form.append("file", attachment.blob, attachment.fileName)
-    const response = await api.post(`/duty/offline/sessions/${session.clientId}/evidences`, form, this.operationConfig(operation))
+    const response = await api.post(`/duty/offline/sessions/${session.clientId}/evidences`, form)
     await dutyStorage.putAttachment({
       ...attachment,
       serverId: Number(response.data.id),
@@ -382,7 +290,7 @@ export class DutySyncEngine {
       form.append("signature_width", String(operation.payload.signature_width || 600))
       form.append("signature_height", String(operation.payload.signature_height || 240))
     }
-    const response = await api.post(`/duty/offline/sessions/${session.clientId}/sign`, form, this.operationConfig(operation))
+    const response = await api.post(`/duty/offline/sessions/${session.clientId}/sign`, form)
     const current = await dutyStorage.getSession(session.clientId)
     if (!current) return
     await dutyStorage.putSession({
@@ -401,14 +309,8 @@ export class DutySyncEngine {
     const active = await dutyStorage.listOperations(this.ownerClass)
     const syncing = active.filter((item) => item.status === "syncing").length
     const failed = active.filter((item) => item.status === "failed").length
-    const stale = active.some((item) => item.failureClass === "generation_closed" || item.status === "quarantined")
-    const unknown = active.some((item) => item.status === "unknown" || item.failureDisposition === "unknown")
-    const maintenance = active.some((item) => item.failureClass === "maintenance_mode" && item.failureDisposition === "paused")
     const pendingSessions = new Set(active.map((item) => item.clientId)).size
-    const preservePhase = ["maintenance", "stale", "quarantined", "error"].includes(this.status.phase)
-    const phase = !navigator.onLine ? "offline" : stale ? "stale" : unknown ? "quarantined" : maintenance ? "maintenance" : syncing ? "syncing" : failed ? "error" : active.length || preservePhase ? this.status.phase : "synced"
-    const firstFailure = active.find((item) => item.lastError)
-    const generationContext = await this.repository().getGenerationContext()
+    const phase = !navigator.onLine ? "offline" : syncing ? "syncing" : failed ? "error" : active.length ? this.status.phase : "synced"
     this.setStatus({
       isOnline: navigator.onLine,
       phase,
@@ -416,10 +318,7 @@ export class DutySyncEngine {
       pendingOperations: active.length,
       total: Math.max(this.status.total, pendingSessions),
       completed: pendingSessions ? Math.max(0, this.status.total - pendingSessions) : this.status.total,
-      lastError: firstFailure?.lastError || this.status.lastError,
-      failureClass: firstFailure?.failureClass || this.status.failureClass,
-      failureDisposition: firstFailure?.failureDisposition || this.status.failureDisposition,
-      generation: generationContext?.generation,
+      lastError: failed ? active.find((item) => item.lastError)?.lastError : this.status.lastError,
     })
   }
 

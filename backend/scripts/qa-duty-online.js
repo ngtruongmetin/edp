@@ -4,7 +4,6 @@ const { loadEnv } = require("../config/env")
 loadEnv()
 
 const { pool } = require("../config/database")
-const { getActiveGenerationHeaders } = require("./qaGenerationEnvelope")
 
 const BASE_URL = process.env.QA_BASE_URL || "http://127.0.0.1:3000"
 const PASSWORD = process.env.CLASS_DEFAULT_PASSWORD || "Nt@12345"
@@ -13,12 +12,11 @@ const ADMIN_USERNAME = process.env.QA_ADMIN_USERNAME || process.env.SEED_ADMIN_U
 const ADMIN_PASSWORD = process.env.QA_ADMIN_PASSWORD || process.env.SEED_ADMIN_PASSWORD || "admin123"
 
 let cookie = ""
-let generationHeaders = {}
 let originalOfflineSetting = null
 const classIds = []
 
 async function request(method, path, body) {
-  const headers = { ...generationHeaders, ...(cookie ? { Cookie: cookie } : {}) }
+  const headers = cookie ? { Cookie: cookie } : {}
   if (body !== undefined && !(body instanceof FormData)) headers["Content-Type"] = "application/json"
   const response = await fetch(`${BASE_URL}${path}`, {
     method,
@@ -86,7 +84,6 @@ async function cleanup() {
 }
 
 async function main() {
-  generationHeaders = await getActiveGenerationHeaders(pool)
   originalOfflineSetting = (await pool.query(`SELECT setting_value, description, updated_at, updated_by FROM system_settings WHERE setting_key='offline_duty_enabled' LIMIT 1`)).rows[0] || null
   const fixture = await setupFixture()
 

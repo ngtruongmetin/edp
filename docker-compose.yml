@@ -48,8 +48,7 @@ services:
 
   frontend:
     build:
-      context: .
-      dockerfile: frontend/Dockerfile
+      context: ./frontend
     container_name: edp-frontend
     restart: unless-stopped
     depends_on:

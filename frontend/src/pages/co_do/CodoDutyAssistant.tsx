@@ -18,7 +18,6 @@ import {
 import { useDutyChat } from "../../utils/useDutyChat"
 import { usePageTitle } from "../../utils/usePageTitle"
 import useKeyboardInsets from "../../utils/useKeyboardInsets"
-import { dutyTotalScore, effectiveViolationScore } from "../../dutyCore"
 
 type DutySession = {
   id: number
@@ -350,7 +349,7 @@ function getRuleMeta(ruleId: number | null, rules: RuleType[]) {
 function getViolationScore(ruleId: number | null, quantity: number, rules: RuleType[]) {
   const rule = getRuleMeta(ruleId, rules)
   if (!rule) return "--"
-  return String(effectiveViolationScore({ score_delta: rule.score_delta, quantity }))
+  return String(rule.score_delta * quantity)
 }
 
 function isResultMessage(message: AssistantMessage): message is ResultMessage {
@@ -411,7 +410,7 @@ function ConfirmCardMessageView({
                     <div className="text-[15px] font-semibold text-slate-900">• {item.name}</div>
                     <div className="mt-2 grid grid-cols-2 gap-2 text-sm text-slate-600">
                       <div>Số lượng: {item.quantity}</div>
-                      <div>Điểm trừ: {effectiveViolationScore(item)}</div>
+                      <div>Điểm trừ: {item.score_delta * item.quantity}</div>
                     </div>
                   </div>
                 ))
@@ -430,7 +429,10 @@ function ConfirmCardMessageView({
               <div className="rounded-[20px] border border-slate-200/70 bg-white px-4 py-3">
                 <div className="text-xs uppercase tracking-[0.14em] text-slate-400">Tổng điểm</div>
                 <div className="mt-1 text-lg font-semibold text-red-600">
-                  {dutyTotalScore(message.violations, 0)}
+                  {message.violations.reduce(
+                    (sum, item) => sum + Number(item.score_delta || 0) * Number(item.quantity || 0),
+                    0,
+                  )}
                 </div>
               </div>
             </div>
@@ -601,7 +603,7 @@ function ResultSheetV2({
                     <div className="grid grid-cols-[1fr_auto] items-end gap-3 rounded-[22px] border border-slate-200/80 bg-white/90 px-4 py-3">
                       <div className="text-xs uppercase tracking-[0.14em] text-slate-400">Điểm</div>
                       <div className="text-lg font-semibold text-red-600">
-                        {rule ? effectiveViolationScore({ score_delta: rule.score_delta, quantity: item.quantity }) : "--"}
+                        {rule ? rule.score_delta * item.quantity : "--"}
                       </div>
                     </div>
 

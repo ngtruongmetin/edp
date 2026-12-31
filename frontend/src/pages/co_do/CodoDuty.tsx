@@ -17,7 +17,6 @@ import { useAuth } from "../../auth/AuthContext"
 import { useDutyOffline } from "../../offline/duty/DutyOfflineContext"
 import { DUTY_STORAGE_CHANGED_EVENT } from "../../offline/duty/storage"
 import type { OfflineDutySession, OfflineDutyViolation } from "../../offline/duty/types"
-import { dutyTotalScore, effectiveViolationScore } from "../../dutyCore"
 
 type Violation = {
   id: number
@@ -345,9 +344,11 @@ export default function CodoDuty() {
     [ruleId, rules],
   )
 
+  const totalScore = violations.reduce((sum, v) => {
+    return sum + v.score_delta * v.quantity
+  }, 0)
   const bonusPoints = Number(session?.bonus_points || 0)
-  const totalScore = dutyTotalScore(violations, 0)
-  const totalWithBonus = dutyTotalScore(violations, bonusPoints)
+  const totalWithBonus = totalScore + bonusPoints
 
   return (
     <div className="edp-mobile-shell flex flex-col bg-slate-50">
@@ -614,7 +615,7 @@ export default function CodoDuty() {
 
                     <div className="flex flex-col items-end gap-2">
                       <div className="rounded-full bg-red-50 px-2.5 py-1 text-xs font-semibold text-red-600">
-                        {effectiveViolationScore(v)}
+                        {v.score_delta * v.quantity}
                       </div>
 
                       <button

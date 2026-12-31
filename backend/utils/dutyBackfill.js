@@ -1,6 +1,5 @@
 const db = require("../db")
 const time = require("./time")
-const { ensureDailySessionsForDate } = require("../modules/duty/materializer")
 
 function isSunday(dateStr) {
   const dt = new Date(String(dateStr) + "T00:00:00")
@@ -20,6 +19,50 @@ function getWeekForDate(date, cb) {
     [`${date} 23:59:59`, `${date} 23:59:59`],
     cb,
   )
+}
+
+function ensureDailySessionsForDate({ weekId, date }, cb) {
+  if (!weekId || !date) return cb(null, { created: 0 })
+
+  const now = time.now()
+  db.serialize(() => {
+    db.run("BEGIN", (err) => {
+      if (err) return cb(err)
+      db.run(
+        `
+          INSERT INTO duty_sessions(week_id,date,red_class,duty_class,status,created_at)
+          SELECT
+            ? as week_id,
+            ? as date,
+            a.red_class,
+            a.duty_class,
+            'draft' as status,
+            ? as created_at
+          FROM schedule_assignments_for_date(?, ?) a
+          WHERE NOT EXISTS (
+              SELECT 1
+              FROM duty_sessions s
+              WHERE s.week_id=?
+                AND s.date=?
+                AND s.red_class=a.red_class
+            )
+          ON CONFLICT (week_id, date, red_class) DO NOTHING
+        `,
+        [weekId, date, now, weekId, date, weekId, date],
+        function (err2) {
+          if (err2) {
+            db.run("ROLLBACK", () => cb(err2))
+            return
+          }
+          const created = this.changes || 0
+          db.run("COMMIT", (err3) => {
+            if (err3) return cb(err3)
+            cb(null, { created })
+          })
+        },
+      )
+    })
+  })
 }
 
 function backfillDates(dates) {

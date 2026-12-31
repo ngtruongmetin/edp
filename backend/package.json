@@ -12,13 +12,6 @@
     "seed:admin": "node scripts/seed_admin.js",
     "test:offline": "node scripts/qa-duty-offline.js",
     "test:online": "node scripts/qa-duty-online.js",
-    "migrate:school-year-lifecycle": "node scripts/migrate_school_year_lifecycle.js",
-    "school-year:bootstrap": "node scripts/school_year_bootstrap.js",
-    "test:lifecycle-routes": "node --test tests/schoolYearLifecycleRoutes.test.js",
-    "test:lifecycle-pg-isolated": "node --test tests/schoolYearPurge.pg.test.js tests/schoolYearMigrations.pg.test.js",
-    "inventory:school-year-deployment": "node scripts/inventory_school_year_deployment.js",
-    "test:lifecycle-fence": "node --test tests/schoolYearGenerationFence.test.js",
-    "test:lifecycle-fence:pg": "node --test tests/schoolYearGenerationFence.pg.test.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],

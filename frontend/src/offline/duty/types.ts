@@ -1,24 +1,4 @@
-export type DutyQueueStatus = "pending" | "syncing" | "completed" | "failed" | "cancelled" | "unknown" | "quarantined"
-
-export type DutyFailureClass =
-  | "network"
-  | "server"
-  | "maintenance_mode"
-  | "generation_closed"
-  | "idempotency_conflict"
-  | "generation_required"
-  | "generation_capability_invalid"
-  | "validation"
-  | "unknown"
-
-export type DutyFailureDisposition = "retryable" | "paused" | "terminal" | "unknown" | "quarantined"
-
-export interface DutyGenerationContext {
-  school_year_id: number
-  generation: number
-  generation_capability: string
-  installation_id: string
-}
+export type DutyQueueStatus = "pending" | "syncing" | "completed" | "failed" | "cancelled"
 
 export type DutyOperationKind =
   | "create_session"
@@ -69,10 +49,6 @@ export interface DutyOfflineDataSnapshot {
   generated_at: string
   valid_until: string | null
   owner_class: string
-  school_year_id?: number
-  generation?: number
-  generation_capability?: string
-  installation_id?: string
   week: DutyWeekSnapshot
   assignments: DutyOfflineAssignmentSnapshot[]
   classes: DutyOfflineClassSnapshot[]
@@ -87,10 +63,6 @@ export interface DutyOfflineManifest {
   valid_until: string | null
   owner_class: string
   week_id: number | null
-  school_year_id?: number
-  generation?: number
-  generation_capability?: string
-  installation_id?: string
 }
 
 export interface DutyOfflineReadiness {
@@ -98,8 +70,6 @@ export interface DutyOfflineReadiness {
   syncing: boolean
   syncedAt?: string
   error?: string
-  stale?: boolean
-  maintenance?: boolean
 }
 
 export interface OfflineDutyViolation {
@@ -116,11 +86,6 @@ export interface OfflineDutyViolation {
 export interface OfflineDutySession {
   clientId: string
   ownerClass: string
-  school_year_id?: number
-  generation?: number
-  generation_capability?: string
-  installation_id?: string
-  generationDisposition?: DutyFailureDisposition
   localId: number
   serverId?: number
   date: string
@@ -144,10 +109,6 @@ export interface DutyOfflineOperation {
   sequence?: number
   clientId: string
   ownerClass: string
-  school_year_id?: number
-  generation?: number
-  generation_capability?: string
-  installation_id?: string
   kind: DutyOperationKind
   createdAt: string
   payload: Record<string, unknown>
@@ -156,8 +117,6 @@ export interface DutyOfflineOperation {
   retryCount: number
   nextAttemptAt: number
   lastError?: string
-  failureClass?: DutyFailureClass
-  failureDisposition?: DutyFailureDisposition
   completedAt?: string
 }
 
@@ -165,10 +124,6 @@ export interface DutyOfflineAttachment {
   id: string
   clientId: string
   ownerClass: string
-  school_year_id?: number
-  generation?: number
-  generation_capability?: string
-  installation_id?: string
   kind: "evidence" | "signature"
   blob: Blob
   fileName: string
@@ -188,13 +143,10 @@ export interface OfflinePinAttemptState {
 
 export interface DutySyncStatus {
   isOnline: boolean
-  phase: "offline" | "idle" | "syncing" | "synced" | "error" | "maintenance" | "stale" | "quarantined"
+  phase: "offline" | "idle" | "syncing" | "synced" | "error"
   pending: number
   pendingOperations: number
   completed: number
   total: number
   lastError?: string
-  failureClass?: DutyFailureClass
-  failureDisposition?: DutyFailureDisposition
-  generation?: number
 }
