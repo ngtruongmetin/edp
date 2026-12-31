@@ -17,9 +17,9 @@ use edp_core::{
     DutyOperation, DutyQueueStatus, ScheduleWeek,
 };
 use gpui::{
-    AnyElement, App, Bounds, Context, Focusable, FontWeight, KeyDownEvent, Render,
-    StatefulInteractiveElement, Subscription, Window, WindowBounds, WindowOptions, div, prelude::*,
-    px, rgb, size,
+    AnyElement, App, Bounds, Context, Focusable, FontWeight, InteractiveElement, KeyDownEvent,
+    MouseButton, Render, StatefulInteractiveElement, Subscription, Window, WindowBounds,
+    WindowOptions, div, prelude::*, px, rgb, size, svg,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputContentType, InputEvent, InputState, MoveDown};
@@ -30,6 +30,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::{Disableable, IndexPath, Sizable, Size, scroll::ScrollableElement as _};
 use gpui_platform::application;
 
+mod codo_dashboard;
 mod components;
 mod landing;
 mod ui;
@@ -115,12 +116,16 @@ enum Screen {
     Login,
     ChangePassword,
     ChangePin,
+    DutyDashboard,
+    DutyDetail,
     Schedule,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ButtonAction {
     Landing,
+    Dashboard,
+    BackToDashboard,
     Schedule,
     LoginScreen,
     Login,
@@ -128,6 +133,21 @@ enum ButtonAction {
     ChangePassword,
     ChangePin,
     ReloadSchedule,
+    QueueViolation,
+    UpdateViolation,
+    QueueSign,
+    ClearSignature,
+    CancelViolationEdit,
+    QueueEvidence,
+    ReloadDutyDetail,
+    CloseRuleSelector,
+    OpenEvidenceModal,
+    CloseEvidenceModal,
+    BrowseEvidence,
+    OpenSignModal,
+    CloseSignModal,
+    ConfirmDeleteEvidence,
+    CancelDeleteEvidence,
     ReconcileDuty,
     SyncDutyQueue,
     ConfirmDiscardDuty,
@@ -163,10 +183,34 @@ struct DesktopApp {
     confirm_pin: gpui::Entity<InputState>,
     status: String,
     duty_sync_status: String,
+    duty_feedback: Option<String>,
+    duty_rule_selector_open: bool,
+    duty_evidence_modal_open: bool,
+    duty_sign_modal_open: bool,
+    pending_evidence_delete: Option<i64>,
     installation_id: String,
     duty_store: FileDutyOperationStore,
     duty_operations: Vec<DutyOperation>,
     duty_generation: Option<DutyGenerationEnvelope>,
+    duty_week_data: Option<serde_json::Value>,
+    duty_detail: Option<serde_json::Value>,
+    duty_detail_error: bool,
+    duty_evidences: Vec<serde_json::Value>,
+    duty_selected_session: Option<i64>,
+    duty_selected_violation: Option<i64>,
+    duty_rules: Vec<serde_json::Value>,
+    duty_client_id: uuid::Uuid,
+    duty_rule_id: gpui::Entity<InputState>,
+    duty_rule_search: gpui::Entity<InputState>,
+    duty_quantity: gpui::Entity<InputState>,
+    duty_note: gpui::Entity<InputState>,
+    duty_file_path: gpui::Entity<InputState>,
+    duty_signature_pin: gpui::Entity<InputState>,
+    duty_pin_hashes: HashMap<String, String>,
+    signature_strokes: Vec<Vec<(f32, f32)>>,
+    signature_drawing: bool,
+    pin_state_path: PathBuf,
+    pin_attempts: HashMap<String, (u8, u128)>,
     pending_discard: Option<uuid::Uuid>,
     busy: bool,
 }
@@ -272,6 +316,7 @@ impl DesktopApp {
         api: ApiClient,
         installation_id: String,
         duty_store: FileDutyOperationStore,
+        pin_state_path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -280,6 +325,18 @@ impl DesktopApp {
             cx.new(|cx| ListState::new(ClassListDelegate::new(class_query.clone()), window, cx));
         let week_select = cx
             .new(|cx| SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx));
+        let duty_rule_id = cx.new(|cx| InputState::new(window, cx).placeholder("Mã lỗi vi phạm"));
+        let duty_rule_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tìm theo tên lỗi hoặc nhóm lỗi"));
+        let duty_quantity = cx.new(|cx| InputState::new(window, cx).placeholder("Số lượng"));
+        let duty_note = cx.new(|cx| InputState::new(window, cx).placeholder("Ghi chú vi phạm"));
+        let duty_file_path =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Đường dẫn tệp ảnh"));
+        let duty_signature_pin = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Nhập PIN")
+                .masked(true)
+        });
         let class_list_subscription = cx.subscribe_in(
             &class_list,
             window,
@@ -325,6 +382,8 @@ impl DesktopApp {
                     .iter()
                     .find(|week| week_option_label(week) == *label)
                     .map(|week| week.id);
+                this.duty_week_data = None;
+                this.load_duty_data(cx);
                 cx.notify();
             }
         });
@@ -385,10 +444,34 @@ impl DesktopApp {
             }),
             status: "Đang kiểm tra phiên đăng nhập...".into(),
             duty_sync_status: String::new(),
+            duty_feedback: None,
+            duty_rule_selector_open: false,
+            duty_evidence_modal_open: false,
+            duty_sign_modal_open: false,
+            pending_evidence_delete: None,
             installation_id,
             duty_store,
             duty_operations: Vec::new(),
             duty_generation: None,
+            duty_week_data: None,
+            duty_detail: None,
+            duty_detail_error: false,
+            duty_evidences: Vec::new(),
+            duty_selected_session: None,
+            duty_selected_violation: None,
+            duty_rules: Vec::new(),
+            duty_client_id: uuid::Uuid::new_v4(),
+            duty_rule_id,
+            duty_rule_search,
+            duty_quantity,
+            duty_note,
+            duty_file_path,
+            duty_signature_pin,
+            duty_pin_hashes: HashMap::new(),
+            signature_strokes: Vec::new(),
+            signature_drawing: false,
+            pin_attempts: load_pin_attempts(&pin_state_path),
+            pin_state_path,
             pending_discard: None,
             busy: true,
         }
@@ -440,8 +523,15 @@ impl DesktopApp {
                     BootResult::Authenticated(user, password_changed) => {
                         view.user = Some(user.clone());
                         if password_changed {
-                            view.screen = Screen::Landing;
+                            view.screen = if user.role == "co_do" {
+                                Screen::DutyDashboard
+                            } else {
+                                Screen::Landing
+                            };
                             view.status.clear();
+                            if user.role == "co_do" {
+                                view.load_schedule(cx);
+                            }
                         } else {
                             view.screen = Screen::ChangePassword;
                             view.status = "Cần đổi mật khẩu trước khi tiếp tục.".into();
@@ -461,6 +551,11 @@ impl DesktopApp {
     fn navigate(&mut self, destination: Screen, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(destination, Screen::Landing) {
             self.screen = Screen::Landing;
+        } else if matches!(destination, Screen::DutyDashboard) {
+            self.screen = Screen::DutyDashboard;
+            if self.weeks.is_empty() && !self.busy {
+                self.load_schedule(cx);
+            }
         } else if matches!(destination, Screen::Schedule) {
             self.screen = Screen::Schedule;
             if self.weeks.is_empty() && !self.busy {
@@ -594,7 +689,11 @@ impl DesktopApp {
                             view.screen = Screen::ChangePassword;
                             view.status = "Cần đổi mật khẩu trước khi tiếp tục.".into();
                         } else {
-                            view.screen = Screen::Schedule;
+                            view.screen = if user.role == "co_do" {
+                                Screen::DutyDashboard
+                            } else {
+                                Screen::Schedule
+                            };
                             view.status.clear();
                             view.load_schedule(cx);
                         }
@@ -734,13 +833,18 @@ impl DesktopApp {
                         .load_operations()
                         .await
                         .map_err(ApiError::Runtime)?;
+                    let pin_hashes = bootstrap
+                        .committees
+                        .iter()
+                        .map(|committee| (committee.class_name.clone(), committee.pin_hash.clone()))
+                        .collect::<HashMap<_, _>>();
                     let generation = DutyGenerationEnvelope {
                         school_year_id: bootstrap.school_year_id,
                         generation: bootstrap.generation,
                         generation_capability: bootstrap.generation_capability,
                         installation_id: bootstrap.installation_id,
                     };
-                    Ok::<_, ApiError>((generation, outcome, operations))
+                    Ok::<_, ApiError>((generation, outcome, operations, pin_hashes))
                 }
                 .await)
             } else {
@@ -759,10 +863,12 @@ impl DesktopApp {
                         view.weeks = weeks;
                         view.week_select_synced = false;
                         view.status.clear();
+                        view.load_duty_data(cx);
                         view.duty_sync_status = match duty_status {
-                            Some(Ok((generation, outcome, operations))) => {
+                            Some(Ok((generation, outcome, operations, pin_hashes))) => {
                                 view.duty_generation = Some(generation.clone());
                                 view.duty_operations = operations;
+                                view.duty_pin_hashes = pin_hashes;
                                 format!(
                                 "Đồng bộ Phiếu trực · năm học {} · generation {} · hoàn tất {} · cần xử lý {}",
                                 generation.school_year_id,
@@ -795,6 +901,1465 @@ impl DesktopApp {
         .detach();
     }
 
+    fn load_duty_data(&mut self, cx: &mut Context<Self>) {
+        if !self.user.as_ref().is_some_and(|user| user.role == "co_do") {
+            return;
+        }
+        let Some(week_id) = self.selected_week_id else {
+            return;
+        };
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let week = api.duty_week(week_id).await;
+            let rules = api.duty_rules().await;
+            let _ = this.update(cx, |view, cx| {
+                if view.selected_week_id == Some(week_id) {
+                    match week {
+                        Ok(data) => view.duty_week_data = Some(data),
+                        Err(error) => {
+                            view.duty_sync_status = format!(
+                                "Không tải được Phiếu trực trong tuần: {}",
+                                error_message(error)
+                            )
+                        }
+                    }
+                }
+                if let Ok(rules) = rules {
+                    view.duty_rules = rules;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_duty_detail(&mut self, session_id: i64, cx: &mut Context<Self>) {
+        self.duty_selected_session = Some(session_id);
+        self.duty_selected_violation = None;
+        self.duty_detail_error = false;
+        self.duty_feedback = None;
+        self.duty_client_id = self
+            .duty_operations
+            .iter()
+            .find(|operation| {
+                operation.kind == edp_core::DutyOperationKind::CreateSession
+                    && server_session_id(operation) == Some(session_id)
+            })
+            .map(|operation| operation.client_id)
+            .unwrap_or_else(uuid::Uuid::new_v4);
+        self.duty_detail = None;
+        let api = self.api.clone();
+        cx.spawn(async move |this, cx| {
+            let result = api.duty_session(session_id).await;
+            let evidence = api.duty_evidence(session_id).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.duty_selected_session == Some(session_id) {
+                    match result {
+                        Ok(detail) => {
+                            let session = detail.get("session").cloned().unwrap_or_default();
+                            if let Some(client_id) = client_id_for_session(
+                                &view.duty_operations,
+                                session_id,
+                                session
+                                    .get("date")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default(),
+                                session
+                                    .get("duty_class")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or_default(),
+                            ) {
+                                view.duty_client_id = client_id;
+                            }
+                            view.duty_detail = Some(detail);
+                        }
+                        Err(error) => {
+                            view.duty_sync_status =
+                                format!("Không tải được Phiếu trực: {}", error_message(error));
+                            view.duty_detail_error = true;
+                            view.duty_feedback =
+                                Some("Không tải được phiếu trực này. Hãy thử lại.".into());
+                        }
+                    }
+                    if let Ok(data) = evidence {
+                        view.duty_evidences = data
+                            .get("images")
+                            .and_then(serde_json::Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn queue_duty_operation(
+        &mut self,
+        kind: edp_core::DutyOperationKind,
+        payload: serde_json::Value,
+        attachment_ids: Vec<uuid::Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(generation), Some(detail), Some(user_class)) = (
+            self.duty_generation.clone(),
+            self.duty_detail.as_ref(),
+            self.user
+                .as_ref()
+                .and_then(|user| user.class_name.as_deref()),
+        ) else {
+            self.duty_sync_status =
+                "Cần tải Phiếu trực và bootstrap generation trước khi xếp thao tác.".into();
+            self.duty_feedback =
+                Some("Chưa thể lưu thay đổi. Hãy tải lại dữ liệu rồi thử lại.".into());
+            cx.notify();
+            return;
+        };
+        let Some(session) = detail.get("session") else {
+            self.duty_sync_status = "Không có dữ liệu Phiếu trực đang chọn.".into();
+            self.duty_feedback = Some("Không thể lưu thay đổi cho phiếu này.".into());
+            cx.notify();
+            return;
+        };
+        let Some(date) = session.get("date").and_then(serde_json::Value::as_str) else {
+            self.duty_sync_status = "Phiếu trực thiếu ngày để tạo session cục bộ.".into();
+            self.duty_feedback = Some("Không thể lưu thay đổi cho phiếu này.".into());
+            cx.notify();
+            return;
+        };
+        let duty_class = session
+            .get("duty_class")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let week_id = session
+            .get("week_id")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or_default();
+        let client_id = self.duty_client_id;
+        let existing = self
+            .duty_operations
+            .iter()
+            .filter(|operation| operation.client_id == client_id)
+            .count();
+        let now = chrono_free_timestamp();
+        let mut operations = Vec::new();
+        if existing == 0 {
+            operations.push(new_duty_operation(NewDutyOperation {
+                client_id,
+                owner_class: user_class,
+                generation: generation.clone(),
+                kind: edp_core::DutyOperationKind::CreateSession,
+                payload: serde_json::json!({
+                    "date": date,
+                    "week_id": week_id,
+                    "red_class": user_class,
+                    "duty_class": duty_class,
+                }),
+                attachment_ids: Vec::new(),
+                sequence: 1,
+                created_at: &now,
+            }));
+        }
+        operations.push(new_duty_operation(NewDutyOperation {
+            client_id,
+            owner_class: user_class,
+            generation,
+            kind,
+            payload,
+            attachment_ids,
+            sequence: existing as u64 + operations.len() as u64 + 1,
+            created_at: &now,
+        }));
+        for operation in &operations {
+            if let Err(error) = self.duty_store.insert_operation(operation.clone()) {
+                self.duty_sync_status = format!("Không xếp được thao tác Phiếu trực: {error}");
+                self.duty_feedback = Some("Không thể lưu thay đổi trên thiết bị.".into());
+                cx.notify();
+                return;
+            }
+        }
+        self.duty_operations.extend(operations);
+        self.duty_sync_status = "Đã xếp thao tác vào hàng đợi Phiếu trực.".into();
+        self.duty_feedback = Some("Đã ghi lại thay đổi trên thiết bị.".into());
+        cx.notify();
+    }
+
+    fn queue_violation_from_form(
+        &mut self,
+        kind: edp_core::DutyOperationKind,
+        cx: &mut Context<Self>,
+    ) {
+        let rule_id = self
+            .duty_rule_id
+            .read(cx)
+            .value()
+            .to_string()
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_default();
+        let quantity = self
+            .duty_quantity
+            .read(cx)
+            .value()
+            .to_string()
+            .trim()
+            .parse::<u32>()
+            .unwrap_or(1);
+        let note = self
+            .duty_note
+            .read(cx)
+            .value()
+            .to_string()
+            .trim()
+            .to_owned();
+        if rule_id <= 0 || note.is_empty() {
+            self.duty_sync_status = "Chọn mã lỗi hợp lệ và nhập ghi chú vi phạm.".into();
+            self.duty_feedback = Some("Chọn lỗi vi phạm và nhập ghi chú trước khi lưu.".into());
+            cx.notify();
+            return;
+        }
+        let violation_client_id = uuid::Uuid::new_v4();
+        let mut payload = serde_json::json!({
+            "rule_id": rule_id,
+            "quantity": quantity.max(1),
+            "note": note,
+            "violation_client_id": violation_client_id,
+        });
+        if kind != edp_core::DutyOperationKind::AddViolation {
+            let Some(violation_id) = self.duty_selected_violation else {
+                self.duty_sync_status = "Chọn vi phạm cần cập nhật trước.".into();
+                self.duty_feedback = Some("Chọn một vi phạm trước khi cập nhật.".into());
+                cx.notify();
+                return;
+            };
+            payload["violation_id"] = serde_json::json!(violation_id);
+        }
+        self.queue_duty_operation(kind, payload, Vec::new(), cx);
+    }
+
+    fn queue_file_operation(&mut self, kind: edp_core::DutyOperationKind, cx: &mut Context<Self>) {
+        use edp_application::DutyAttachmentError;
+        let raw_path = self.duty_file_path.read(cx).value().to_string();
+        let path = std::path::PathBuf::from(raw_path.trim());
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        let mime_type = match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
+            "webp" => "image/webp",
+            _ => {
+                self.duty_sync_status = "Chỉ hỗ trợ tệp JPG, PNG hoặc WebP.".into();
+                self.duty_feedback = Some("Chọn ảnh JPG, PNG hoặc WebP.".into());
+                cx.notify();
+                return;
+            }
+        };
+        let attachment_id = uuid::Uuid::new_v4();
+        match self
+            .duty_store
+            .store_attachment(attachment_id, &path, file_name, mime_type)
+        {
+            Ok(()) => {
+                self.queue_duty_operation(kind, serde_json::json!({}), vec![attachment_id], cx)
+            }
+            Err(DutyAttachmentError::Missing) => {
+                self.duty_sync_status = "Không tìm thấy tệp ảnh đã chọn.".into();
+                self.duty_feedback = Some("Không tìm thấy ảnh đã chọn.".into());
+            }
+            Err(error) => {
+                self.duty_sync_status = format!("Không đọc được ảnh minh chứng: {error}");
+                self.duty_feedback = Some("Không đọc được ảnh minh chứng.".into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn queue_signature(&mut self, cx: &mut Context<Self>) -> bool {
+        let pin = self.duty_signature_pin.read(cx).value().to_string();
+        if pin.len() != 6 || !pin.bytes().all(|digit| digit.is_ascii_digit()) {
+            self.duty_sync_status = "Nhập PIN gồm 6 chữ số.".into();
+            self.duty_feedback = Some("PIN gồm 6 chữ số.".into());
+            cx.notify();
+            return false;
+        }
+        let Some(duty_class) = self
+            .duty_detail
+            .as_ref()
+            .and_then(|detail| detail.get("session"))
+            .and_then(|session| session.get("duty_class"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
+            self.duty_sync_status = "Không thể xác nhận phiếu này.".into();
+            self.duty_feedback = Some("Không thể xác nhận phiếu này.".into());
+            cx.notify();
+            return false;
+        };
+        let Some(pin_hash) = self.duty_pin_hashes.get(&duty_class).cloned() else {
+            self.duty_sync_status = "Tải lại dữ liệu lớp trực để xác nhận.".into();
+            self.duty_feedback = Some("Tải lại dữ liệu lớp trực để xác nhận phiếu.".into());
+            cx.notify();
+            return false;
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_millis())
+            .unwrap_or_default();
+        let (mut failed_attempts, mut locked_until) = self
+            .pin_attempts
+            .get(&duty_class)
+            .copied()
+            .unwrap_or_default();
+        if locked_until > now {
+            self.duty_sync_status = "PIN tạm khóa. Thử lại sau 5 phút.".into();
+            self.duty_feedback = Some("PIN tạm khóa. Thử lại sau 5 phút.".into());
+            cx.notify();
+            return false;
+        }
+        let valid_pin = duty_pin_matches(&pin, &pin_hash);
+        if !valid_pin {
+            failed_attempts = failed_attempts.saturating_add(1).min(5);
+            if failed_attempts >= 5 {
+                locked_until = now + 5 * 60 * 1000;
+                failed_attempts = 0;
+            }
+            self.pin_attempts
+                .insert(duty_class.clone(), (failed_attempts, locked_until));
+            let saved = save_pin_attempts(&self.pin_state_path, &self.pin_attempts).is_ok();
+            self.duty_sync_status = "PIN không đúng.".into();
+            self.duty_feedback = Some(if !saved {
+                "Không lưu được trạng thái PIN trên thiết bị.".into()
+            } else if locked_until > now {
+                "PIN đã tạm khóa 5 phút.".into()
+            } else {
+                "PIN không đúng.".into()
+            });
+            cx.notify();
+            return false;
+        }
+        let Some(signature_svg) = signature_svg(&self.signature_strokes) else {
+            self.duty_sync_status = "Vui lòng ký xác nhận trước.".into();
+            self.duty_feedback = Some("Vui lòng ký vào vùng chữ ký trước.".into());
+            cx.notify();
+            return false;
+        };
+        self.pin_attempts.insert(duty_class, (0, 0));
+        let _ = save_pin_attempts(&self.pin_state_path, &self.pin_attempts);
+        self.queue_duty_operation(
+            edp_core::DutyOperationKind::Sign,
+            serde_json::json!({
+                "signature_svg": signature_svg,
+                "signature_width": 600,
+                "signature_height": 240,
+            }),
+            Vec::new(),
+            cx,
+        );
+        true
+    }
+
+    fn start_duty(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(class_name) = self
+            .user
+            .as_ref()
+            .and_then(|user| user.class_name.as_deref())
+            .map(str::to_owned)
+        else {
+            self.duty_sync_status = "Không xác định được lớp cờ đỏ đang đăng nhập.".into();
+            cx.notify();
+            return;
+        };
+        let Some(week) = self.weeks.first().cloned() else {
+            self.duty_sync_status = "Chưa tải được tuần trực hiện tại.".into();
+            cx.notify();
+            return;
+        };
+        let Some(assignment) = week
+            .assignments
+            .iter()
+            .find(|assignment| assignment.red_class == class_name)
+            .cloned()
+        else {
+            self.duty_sync_status = "Chưa có lịch trực cho lớp bạn trong tuần hiện tại.".into();
+            cx.notify();
+            return;
+        };
+        let Some(generation) = self.duty_generation.clone() else {
+            self.duty_sync_status = "Chưa có generation an toàn để tạo Phiếu trực.".into();
+            cx.notify();
+            return;
+        };
+        let client_id = uuid::Uuid::new_v4();
+        let now = chrono_free_timestamp();
+        let operation = new_duty_operation(NewDutyOperation {
+            client_id,
+            owner_class: &class_name,
+            generation,
+            kind: edp_core::DutyOperationKind::CreateSession,
+            payload: serde_json::json!({
+                "date": codo_dashboard::today_iso(),
+                "week_id": week.id,
+                "duty_class": assignment.duty_class,
+            }),
+            attachment_ids: Vec::new(),
+            sequence: 1,
+            created_at: &now,
+        });
+        match self.duty_store.insert_operation(operation.clone()) {
+            Ok(()) => {
+                self.duty_client_id = client_id;
+                self.duty_selected_session = None;
+                self.duty_operations.push(operation);
+                self.selected_week_id = Some(week.id);
+                self.week_select_synced = false;
+                self.duty_week_data = None;
+                self.duty_sync_status = "Đã tạo Phiếu trực cục bộ. Đang đồng bộ...".into();
+                self.sync_duty_queue(cx);
+            }
+            Err(error) => {
+                self.duty_sync_status = format!("Không tạo được Phiếu trực: {error}");
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_duty_dashboard(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let sessions = self
+            .duty_week_data
+            .as_ref()
+            .and_then(|data| data.get("sessions"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|session| {
+                session.get("red_class").and_then(serde_json::Value::as_str)
+                    == self
+                        .user
+                        .as_ref()
+                        .and_then(|user| user.class_name.as_deref())
+            })
+            .collect::<Vec<_>>();
+        let session_rows = sessions
+            .iter()
+            .map(|session| {
+                let id = session
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                let date = session
+                    .get("date")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("--");
+                let duty_class = session
+                    .get("duty_class")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("--");
+                let status = session
+                    .get("status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("draft");
+                let total_score = session
+                    .get("total_score")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_default();
+                let violation_score = session
+                    .get("violation_score")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_default();
+                let bonus_points = session
+                    .get("bonus_points")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_default();
+                let entity = cx.entity();
+                let red_class = self
+                    .user
+                    .as_ref()
+                    .and_then(|user| user.class_name.as_deref())
+                    .unwrap_or("--");
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded(px(ui::tokens::CONTROL_RADIUS))
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BLUE_SOFT))
+                    .bg(rgb(ui::tokens::SURFACE))
+                    .px_4()
+                    .py_3()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(ui::tokens::PAGE)))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_start()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(ui::tokens::TEXT))
+                                            .child(format!(
+                                                "{} {}",
+                                                weekday_label(date),
+                                                format_date_vn(date)
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                                            .child(format!(
+                                                "Cờ đỏ {red_class} · trực {duty_class}"
+                                            )),
+                                    ),
+                            )
+                            .child(status_badge(
+                                if status == "signed" {
+                                    "Đã ký"
+                                } else {
+                                    "Nháp"
+                                },
+                                if status == "signed" {
+                                    ui::tokens::GREEN_TEXT
+                                } else {
+                                    ui::tokens::BLUE_TEXT
+                                },
+                                if status == "signed" {
+                                    ui::tokens::GREEN_SOFT
+                                } else {
+                                    ui::tokens::BLUE_SOFT
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_wrap()
+                            .gap_x_4()
+                            .gap_y_1()
+                            .child(score_metric(
+                                "Tổng điểm",
+                                total_score,
+                                if total_score >= 0.0 {
+                                    ui::tokens::GREEN_TEXT
+                                } else {
+                                    ui::tokens::ROSE_TEXT
+                                },
+                            ))
+                            .child(score_metric(
+                                "Vi phạm",
+                                violation_score,
+                                ui::tokens::TEXT_SECONDARY,
+                            ))
+                            .child(score_metric(
+                                "Điểm cộng",
+                                bonus_points,
+                                ui::tokens::BLUE_TEXT,
+                            )),
+                    )
+                    .on_mouse_down(MouseButton::Left, move |_, _, app| {
+                        entity.update(app, |view, cx| {
+                            view.screen = Screen::DutyDetail;
+                            view.load_duty_detail(id, cx);
+                            cx.notify();
+                        })
+                    })
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        surface_card()
+            .p_5()
+            .gap_3()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui::tokens::TEXT))
+                            .child("Phiếu trực trong tuần"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ui::tokens::TEXT_MUTED))
+                            .child(format!("{} phiếu", sessions.len())),
+                    ),
+            )
+            .when(sessions.is_empty(), |panel| {
+                panel.child(empty_message("Chưa có Phiếu trực trong tuần đang xem."))
+            })
+            .children(session_rows)
+            .into_any_element()
+    }
+
+    fn render_duty_detail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let detail = self.duty_detail.as_ref();
+        let session = detail.and_then(|data| data.get("session"));
+        let violations = detail
+            .and_then(|data| data.get("violations"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let signed = session
+            .and_then(|session| session.get("status"))
+            .and_then(serde_json::Value::as_str)
+            == Some("signed");
+        let existing_signature = session
+            .and_then(|session| session.get("signature_svg"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|signature| !signature.trim().is_empty())
+            .map(str::to_owned);
+        let score = violations
+            .iter()
+            .map(|violation| {
+                violation
+                    .get("score_delta")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_default()
+                    * violation
+                        .get("quantity")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(1.0)
+            })
+            .sum::<f64>();
+        let bonus = session
+            .and_then(|session| session.get("bonus_points"))
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_default();
+        let total = score + bonus;
+        let session_title = session.map_or_else(
+            || "Chi tiết phiếu trực".to_owned(),
+            |session| {
+                format!(
+                    "Phiếu trực ngày {} · Cờ đỏ {} · trực {}",
+                    format_date_vn(
+                        session
+                            .get("date")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                    ),
+                    session
+                        .get("red_class")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("--"),
+                    session
+                        .get("duty_class")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("--")
+                )
+            },
+        );
+        let violation_rows = violations
+            .iter()
+            .map(|violation| {
+                let id = violation
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                let name = violation
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Vi phạm");
+                let quantity = violation
+                    .get("quantity")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(1);
+                let note = violation
+                    .get("note")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let rule_id = violation
+                    .get("rule_id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                let entity = cx.entity();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::PAGE))
+                    .p_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(ui::tokens::TEXT))
+                            .child(format!("{name} · x{quantity} · {note}")),
+                    )
+                    .child(
+                        Button::new(format!("duty-violation-edit-{id}"))
+                            .label("Sửa")
+                            .xsmall()
+                            .secondary()
+                            .on_click(move |_, window, app| {
+                                entity.update(app, |view, cx| {
+                                    let note = note.clone();
+                                    view.duty_selected_violation = Some(id);
+                                    view.duty_rule_id.update(cx, |input, cx| {
+                                        input.set_value(rule_id.to_string(), window, cx)
+                                    });
+                                    view.duty_quantity.update(cx, |input, cx| {
+                                        input.set_value(quantity.to_string(), window, cx)
+                                    });
+                                    view.duty_note
+                                        .update(cx, |input, cx| input.set_value(note, window, cx));
+                                    cx.notify();
+                                })
+                            }),
+                    )
+                    .child(
+                        Button::new(format!("duty-violation-delete-{id}"))
+                            .label("Xóa")
+                            .xsmall()
+                            .danger()
+                            .on_click({
+                                let entity = cx.entity();
+                                move |_, _, app| {
+                                    entity.update(app, |view, cx| {
+                                        view.duty_selected_violation = Some(id);
+                                        view.queue_duty_operation(
+                                            edp_core::DutyOperationKind::DeleteViolation,
+                                            serde_json::json!({"violation_id": id}),
+                                            Vec::new(),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let selected_rule_id = self
+            .duty_rule_id
+            .read(cx)
+            .value()
+            .to_string()
+            .parse::<i64>()
+            .ok();
+        let selected_rule_label = self
+            .duty_rules
+            .iter()
+            .find(|rule| rule.get("id").and_then(serde_json::Value::as_i64) == selected_rule_id)
+            .and_then(|rule| rule.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Chọn lỗi vi phạm")
+            .to_owned();
+        let evidence_rows = self
+            .duty_evidences
+            .iter()
+            .map(|image| {
+                let id = image
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                let name = image
+                    .get("file_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Ảnh minh chứng");
+                let entity = cx.entity();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::PAGE))
+                    .px_3()
+                    .py_2()
+                    .text_sm()
+                    .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                    .child(
+                        div()
+                            .min_w(px(0.0))
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        Button::new(format!("duty-evidence-delete-{id}"))
+                            .label("Xóa")
+                            .xsmall()
+                            .danger()
+                            .on_click(move |_, _, app| {
+                                entity.update(app, |view, cx| {
+                                    view.pending_evidence_delete = Some(id);
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let content = if session.is_some() {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .when_some(self.duty_feedback.clone(), |panel, feedback| {
+                    panel.child(status_banner(&feedback, false))
+                })
+                .child(
+                    surface_card()
+                        .p_5()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(section_heading("Phiếu trực"))
+                                .child(status_badge(
+                                    if signed { "Đã ký" } else { "Nháp" },
+                                    if signed {
+                                        ui::tokens::GREEN_TEXT
+                                    } else {
+                                        ui::tokens::BLUE_TEXT
+                                    },
+                                    if signed {
+                                        ui::tokens::GREEN_SOFT
+                                    } else {
+                                        ui::tokens::BLUE_SOFT
+                                    },
+                                )),
+                        )
+                        .child(div().text_sm().child(session_title.clone()))
+                        .child(div().grid().grid_cols(3).gap_2().children([
+                            score_card("Vi phạm", score, ui::tokens::TEXT),
+                            score_card("Cộng sổ đầu bài", bonus, ui::tokens::BLUE_TEXT),
+                            score_card(
+                                "Tổng điểm",
+                                total,
+                                if total >= 0.0 {
+                                    ui::tokens::GREEN_TEXT
+                                } else {
+                                    ui::tokens::ROSE_TEXT
+                                },
+                            ),
+                        ])),
+                )
+                .child(
+                    surface_card()
+                        .p_5()
+                        .gap_3()
+                        .child(section_heading("Vi phạm"))
+                        .when(violations.is_empty(), |panel| {
+                            panel.child(empty_message("Chưa có vi phạm nào được ghi nhận."))
+                        })
+                        .children(violation_rows)
+                        .child(field(
+                            "Lỗi vi phạm",
+                            Button::new("duty-rule-selector")
+                                .label(selected_rule_label)
+                                .w_full()
+                                .h(px(48.0))
+                                .justify_start()
+                                .secondary()
+                                .on_click({
+                                    let entity = cx.entity();
+                                    move |_, window, app| {
+                                        entity.update(app, |view, cx| {
+                                            view.duty_rule_selector_open = true;
+                                            view.duty_rule_search.update(cx, |input, cx| {
+                                                input.set_value("", window, cx)
+                                            });
+                                            cx.notify();
+                                        });
+                                    }
+                                }),
+                        ))
+                        .child(div().flex().child(field(
+                            "Số lần",
+                            input_surface(Input::new(&self.duty_quantity), false),
+                        )))
+                        .child(field(
+                            "Ghi chú",
+                            input_surface(Input::new(&self.duty_note), false),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_2()
+                                .child(command_button(
+                                    if self.duty_selected_violation.is_some() {
+                                        "Lưu thay đổi"
+                                    } else {
+                                        "Thêm vi phạm"
+                                    },
+                                    self.busy,
+                                    if self.duty_selected_violation.is_some() {
+                                        ButtonAction::UpdateViolation
+                                    } else {
+                                        ButtonAction::QueueViolation
+                                    },
+                                    cx,
+                                ))
+                                .when(self.duty_selected_violation.is_some(), |row| {
+                                    row.child(command_button(
+                                        "Hủy sửa",
+                                        self.busy,
+                                        ButtonAction::CancelViolationEdit,
+                                        cx,
+                                    ))
+                                }),
+                        ),
+                )
+                .child(
+                    surface_card()
+                        .p_5()
+                        .gap_3()
+                        .child(section_heading("Minh chứng vi phạm"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(ui::tokens::TEXT_MUTED))
+                                .child(format!("{}/10 ảnh", evidence_rows.len())),
+                        )
+                        .when(evidence_rows.is_empty(), |panel| {
+                            panel.child(empty_message("Chưa có ảnh minh chứng."))
+                        })
+                        .children(evidence_rows)
+                        .child(command_button(
+                            "Thêm ảnh minh chứng",
+                            self.busy,
+                            ButtonAction::OpenEvidenceModal,
+                            cx,
+                        )),
+                )
+                .child(
+                    surface_card()
+                        .p_5()
+                        .gap_3()
+                        .child(section_heading("Ký xác nhận"))
+                        .when_some(existing_signature, |panel, signature| {
+                            panel.child(
+                                div()
+                                    .w_full()
+                                    .h(px(150.0))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(ui::tokens::BORDER))
+                                    .bg(rgb(ui::tokens::SURFACE))
+                                    .child(svg().data(signature.as_bytes()).size_full()),
+                            )
+                        })
+                        .child(command_button(
+                            if signed {
+                                "Ký lại"
+                            } else {
+                                "Ký xác nhận"
+                            },
+                            self.busy,
+                            ButtonAction::OpenSignModal,
+                            cx,
+                        )),
+                )
+                .child(self.render_duty_status(cx))
+                .into_any_element()
+        } else {
+            let mut loading = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(empty_message(if self.duty_detail_error {
+                    "Không tải được phiếu trực này. Hãy thử lại."
+                } else {
+                    "Đang tải chi tiết phiếu trực..."
+                }));
+            if self.duty_detail_error {
+                loading = loading.child(command_button(
+                    "Thử lại",
+                    self.busy,
+                    ButtonAction::ReloadDutyDetail,
+                    cx,
+                ));
+            }
+            loading.into_any_element()
+        };
+
+        let rule_modal = if self.duty_rule_selector_open {
+            Some(self.render_rule_selector_modal(cx))
+        } else {
+            None
+        };
+        let evidence_modal = if self.duty_evidence_modal_open {
+            Some(self.render_evidence_modal(cx))
+        } else {
+            None
+        };
+        let sign_modal = if self.duty_sign_modal_open {
+            Some(self.render_sign_modal(cx))
+        } else {
+            None
+        };
+        let evidence_delete_modal = if self.pending_evidence_delete.is_some() {
+            Some(self.render_delete_evidence_modal(cx))
+        } else {
+            None
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .relative()
+            .bg(rgb(ui::tokens::PAGE))
+            .child(self.render_header(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .overflow_y_scrollbar()
+                    .px_6()
+                    .py_5()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.0))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(command_button(
+                                "Về Dashboard",
+                                false,
+                                ButtonAction::BackToDashboard,
+                                cx,
+                            ))
+                            .child(content),
+                    ),
+            )
+            .when_some(rule_modal, |root, modal| root.child(modal))
+            .when_some(evidence_modal, |root, modal| root.child(modal))
+            .when_some(sign_modal, |root, modal| root.child(modal))
+            .when_some(evidence_delete_modal, |root, modal| root.child(modal))
+            .into_any_element()
+    }
+
+    fn render_rule_selector_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self
+            .duty_rule_search
+            .read(cx)
+            .value()
+            .to_string()
+            .trim()
+            .to_lowercase();
+        let rules = self
+            .duty_rules
+            .iter()
+            .filter(|rule| {
+                rule.get("is_active")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(true)
+            })
+            .filter(|rule| {
+                if query.is_empty() {
+                    return true;
+                }
+                let name = rule
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_lowercase();
+                let category = rule
+                    .get("category")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_lowercase();
+                name.contains(&query) || category.contains(&query)
+            })
+            .collect::<Vec<_>>();
+        let rows = rules
+            .into_iter()
+            .map(|rule| {
+                let id = rule
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or_default();
+                let name = rule
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Lỗi vi phạm")
+                    .to_owned();
+                let category = rule
+                    .get("category")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Khác")
+                    .to_owned();
+                let score = rule
+                    .get("score_delta")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_default();
+                let entity = cx.entity();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::SURFACE))
+                    .px_3()
+                    .py_3()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(ui::tokens::PAGE)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(ui::tokens::TEXT))
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(ui::tokens::TEXT_MUTED))
+                                    .child(category),
+                            ),
+                    )
+                    .child(status_badge(
+                        format_score(score),
+                        if score < 0.0 {
+                            ui::tokens::ROSE_TEXT
+                        } else {
+                            ui::tokens::GREEN_TEXT
+                        },
+                        if score < 0.0 {
+                            ui::tokens::ROSE_SOFT
+                        } else {
+                            ui::tokens::GREEN_SOFT
+                        },
+                    ))
+                    .on_mouse_down(MouseButton::Left, move |_, window, app| {
+                        entity.update(app, |view, cx| {
+                            view.duty_rule_id.update(cx, |input, cx| {
+                                input.set_value(id.to_string(), window, cx)
+                            });
+                            view.duty_rule_selector_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let mut panel = div()
+            .w_full()
+            .max_w(px(560.0))
+            .max_h(px(640.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .overflow_y_scrollbar()
+            .rounded(px(ui::tokens::CARD_RADIUS))
+            .border_1()
+            .border_color(rgb(ui::tokens::BORDER))
+            .bg(rgb(ui::tokens::SURFACE))
+            .p_5()
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_heading("Chọn lỗi vi phạm"))
+                    .child(command_button(
+                        "Đóng",
+                        false,
+                        ButtonAction::CloseRuleSelector,
+                        cx,
+                    )),
+            )
+            .child(field(
+                "Tìm lỗi",
+                input_surface(Input::new(&self.duty_rule_search), false),
+            ));
+        if rows.is_empty() {
+            panel = panel.child(empty_message("Không tìm thấy lỗi phù hợp."));
+        } else {
+            panel = panel.children(rows);
+        }
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(ui::tokens::TEXT).opacity(0.42))
+            .p_6()
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_evidence_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(ui::tokens::TEXT).opacity(0.42))
+            .p_6()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(480.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded(px(ui::tokens::CARD_RADIUS))
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::SURFACE))
+                    .p_5()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_heading("Thêm ảnh minh chứng"))
+                            .child(command_button(
+                                "Đóng",
+                                false,
+                                ButtonAction::CloseEvidenceModal,
+                                cx,
+                            )),
+                    )
+                    .child(empty_message("Chọn đường dẫn tới ảnh JPG, PNG hoặc WebP."))
+                    .child(field(
+                        "Đường dẫn ảnh",
+                        input_surface(Input::new(&self.duty_file_path), false),
+                    ))
+                    .child(command_button(
+                        "Chọn ảnh...",
+                        false,
+                        ButtonAction::BrowseEvidence,
+                        cx,
+                    ))
+                    .child(command_button(
+                        "Thêm ảnh",
+                        self.busy,
+                        ButtonAction::QueueEvidence,
+                        cx,
+                    )),
+            )
+            .into_any_element()
+    }
+
+    fn render_sign_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let signature_svg = signature_svg_data(&self.signature_strokes);
+        let signature_entity = cx.entity();
+        let signature_pad = div()
+            .w_full()
+            .h(px(220.0))
+            .relative()
+            .overflow_hidden()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(ui::tokens::BORDER))
+            .bg(rgb(ui::tokens::SURFACE))
+            .child(svg().data(signature_svg.as_bytes()).size_full())
+            .on_mouse_down(MouseButton::Left, move |event, _, app| {
+                signature_entity.update(app, |view, cx| {
+                    view.signature_drawing = true;
+                    view.signature_strokes.push(vec![(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                    )]);
+                    cx.notify();
+                });
+            })
+            .on_mouse_move({
+                let signature_entity = cx.entity();
+                move |event, _, app| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        return;
+                    }
+                    signature_entity.update(app, |view, cx| {
+                        if view.signature_drawing {
+                            if let Some(stroke) = view.signature_strokes.last_mut() {
+                                stroke.push((
+                                    f32::from(event.position.x),
+                                    f32::from(event.position.y),
+                                ));
+                            }
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .on_mouse_up(MouseButton::Left, {
+                let signature_entity = cx.entity();
+                move |_, _, app| {
+                    signature_entity.update(app, |view, cx| {
+                        view.signature_drawing = false;
+                        cx.notify();
+                    });
+                }
+            })
+            .into_any_element();
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(ui::tokens::TEXT).opacity(0.42))
+            .p_6()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded(px(ui::tokens::CARD_RADIUS))
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::SURFACE))
+                    .p_5()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_heading("Ký xác nhận"))
+                            .child(command_button(
+                                "Đóng",
+                                false,
+                                ButtonAction::CloseSignModal,
+                                cx,
+                            )),
+                    )
+                    .child(field(
+                        "PIN Ban cán sự lớp",
+                        input_surface(Input::new(&self.duty_signature_pin), false),
+                    ))
+                    .child(signature_pad)
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(command_button(
+                                "Xóa chữ ký",
+                                false,
+                                ButtonAction::ClearSignature,
+                                cx,
+                            ))
+                            .child(command_button(
+                                "Xác nhận ký",
+                                self.busy,
+                                ButtonAction::QueueSign,
+                                cx,
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_delete_evidence_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .absolute()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgb(ui::tokens::TEXT).opacity(0.42))
+            .p_6()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(420.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded(px(ui::tokens::CARD_RADIUS))
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::SURFACE))
+                    .p_5()
+                    .shadow_lg()
+                    .child(section_heading("Xóa ảnh minh chứng?"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                            .child("Ảnh sẽ bị xóa khỏi phiếu trực."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(command_button(
+                                "Hủy",
+                                false,
+                                ButtonAction::CancelDeleteEvidence,
+                                cx,
+                            ))
+                            .child(command_button(
+                                "Xóa ảnh",
+                                self.busy,
+                                ButtonAction::ConfirmDeleteEvidence,
+                                cx,
+                            )),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn reconcile_duty(&mut self, cx: &mut Context<Self>) {
         if self.busy || !self.user.as_ref().is_some_and(|user| user.role == "co_do") {
             return;
@@ -813,29 +2378,45 @@ impl DesktopApp {
                         "Bootstrap Phiếu trực trả về mã cài đặt khác thiết bị này.".into(),
                     ));
                 }
-                let operations = store
-                    .load_operations()
+                let coordinator =
+                    DutySyncCoordinator::new(store.clone(), api.clone(), SystemDutySyncClock);
+                let outcome = coordinator
+                    .sync_due_operations()
                     .await
-                    .map_err(ApiError::Runtime)?;
+                    .map_err(|error| ApiError::Runtime(error.to_string()))?;
+                let operations = store.load_operations().await.map_err(ApiError::Runtime)?;
+                let pin_hashes = bootstrap
+                    .committees
+                    .iter()
+                    .map(|committee| (committee.class_name.clone(), committee.pin_hash.clone()))
+                    .collect::<HashMap<_, _>>();
                 let generation = DutyGenerationEnvelope {
                     school_year_id: bootstrap.school_year_id,
                     generation: bootstrap.generation,
                     generation_capability: bootstrap.generation_capability,
                     installation_id: bootstrap.installation_id,
                 };
-                Ok::<_, ApiError>((generation, operations))
+                Ok::<_, ApiError>((generation, outcome, operations, pin_hashes))
             }
             .await;
             let _ = this.update(cx, |view, cx| {
                 view.busy = false;
                 match result {
-                    Ok((generation, operations)) => {
+                    Ok((generation, outcome, operations, pin_hashes)) => {
                         view.duty_generation = Some(generation.clone());
                         view.duty_operations = operations;
+                        view.duty_pin_hashes = pin_hashes;
                         view.duty_sync_status = format!(
-                            "Đã đối soát · năm học {} · generation {} · capability hiện tại đã được kiểm tra",
-                            generation.school_year_id, generation.generation
+                            "Đã đối soát · năm học {} · generation {} · hoàn tất {} · cần xử lý {}",
+                            generation.school_year_id,
+                            generation.generation,
+                            outcome.completed,
+                            outcome.quarantined + outcome.permanently_failed + outcome.paused
                         );
+                        view.load_duty_data(cx);
+                        if let Some(session_id) = view.duty_selected_session {
+                            view.load_duty_detail(session_id, cx);
+                        }
                     }
                     Err(error) => {
                         view.duty_sync_status = format!(
@@ -913,6 +2494,7 @@ impl DesktopApp {
                 match result {
                     Ok((outcome, operations)) => {
                         view.duty_operations = operations;
+                        view.duty_feedback = None;
                         view.duty_sync_status = format!(
                             "Đồng bộ xong · hoàn tất {} · chờ thử lại {} · thất bại {} · cách ly {}",
                             outcome.completed,
@@ -920,9 +2502,25 @@ impl DesktopApp {
                             outcome.permanently_failed,
                             outcome.quarantined
                         );
+                        view.load_duty_data(cx);
+                        let created_session_id = view
+                            .duty_operations
+                            .iter()
+                            .find(|operation| {
+                                operation.client_id == view.duty_client_id
+                                    && operation.kind
+                                        == edp_core::DutyOperationKind::CreateSession
+                            })
+                            .and_then(server_session_id);
+                        if let Some(session_id) = view.duty_selected_session.or(created_session_id) {
+                            view.screen = Screen::DutyDetail;
+                            view.load_duty_detail(session_id, cx);
+                        }
                     }
                     Err(error) => {
                         view.duty_sync_status = format!("Không đồng bộ được queue: {error}");
+                        view.duty_feedback =
+                            Some("Chưa cập nhật được phiếu. Hãy thử lại.".into());
                     }
                 }
                 cx.notify();
@@ -969,12 +2567,21 @@ impl DesktopApp {
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        let landing_action = nav_button(
-            "Trang chủ",
-            self.screen == Screen::Landing,
-            ButtonAction::Landing,
-            cx,
-        );
+        let landing_action = if self.user.as_ref().is_some_and(|user| user.role == "co_do") {
+            nav_button(
+                "Dashboard",
+                self.screen == Screen::DutyDashboard,
+                ButtonAction::Dashboard,
+                cx,
+            )
+        } else {
+            nav_button(
+                "Trang chủ",
+                self.screen == Screen::Landing,
+                ButtonAction::Landing,
+                cx,
+            )
+        };
         let schedule_action = nav_button(
             "Lịch trực",
             self.screen == Screen::Schedule,
@@ -1340,6 +2947,7 @@ impl DesktopApp {
         )
     }
 
+    #[allow(dead_code)]
     fn render_duty_queue(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let attention = duty_attention_rows(&self.duty_operations, self.duty_generation.as_ref());
         let attention_empty = attention.is_empty();
@@ -1476,6 +3084,15 @@ impl DesktopApp {
                             .text_color(rgb(ui::tokens::TEXT_SECONDARY))
                             .child(format!("Lý do: {reason}")),
                     )
+                    .when_some(server_receipt_label(&operation), |row, receipt| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(ui::tokens::GREEN_TEXT))
+                                .child(format!("Receipt máy chủ: {receipt}")),
+                        )
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -1592,9 +3209,130 @@ impl DesktopApp {
             .into_any_element()
     }
 
+    fn render_duty_status(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let operations = self
+            .duty_operations
+            .iter()
+            .filter(|operation| operation.client_id == self.duty_client_id)
+            .collect::<Vec<_>>();
+        let rows = operations
+            .into_iter()
+            .map(|operation| {
+                let status = match operation.status {
+                    DutyQueueStatus::Completed => "Đã cập nhật",
+                    DutyQueueStatus::Pending | DutyQueueStatus::Syncing => "Đang chờ cập nhật",
+                    DutyQueueStatus::Failed => "Cần kiểm tra",
+                    DutyQueueStatus::Cancelled => "Đã hủy",
+                    DutyQueueStatus::Quarantined | DutyQueueStatus::Unknown => "Không thể tiếp tục",
+                };
+                let needs_removal = matches!(
+                    operation.status,
+                    DutyQueueStatus::Quarantined | DutyQueueStatus::Unknown
+                );
+                let id = operation.id;
+                let row_entity = cx.entity();
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ui::tokens::BORDER))
+                    .bg(rgb(ui::tokens::PAGE))
+                    .px_3()
+                    .py_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(rgb(ui::tokens::TEXT_SECONDARY))
+                            .child(format!("{} · {status}", duty_kind_label(operation.kind))),
+                    )
+                    .when(needs_removal, |row| {
+                        row.child(
+                            Button::new(format!("duty-detail-remove-{id}"))
+                                .label("Bỏ thay đổi")
+                                .xsmall()
+                                .danger()
+                                .on_click(move |_, _, app| {
+                                    row_entity.update(app, |view, cx| {
+                                        view.pending_discard = Some(id);
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+        let mut panel = surface_card()
+            .p_5()
+            .gap_3()
+            .child(section_heading("Tình trạng phiếu"));
+        if rows.is_empty() {
+            panel = panel.child(empty_message("Phiếu chưa có thay đổi cần cập nhật."));
+        } else {
+            panel = panel.children(rows);
+        }
+        panel = panel.child(command_button(
+            if self.busy {
+                "Đang cập nhật..."
+            } else {
+                "Thử cập nhật phiếu"
+            },
+            self.busy,
+            ButtonAction::SyncDutyQueue,
+            cx,
+        ));
+        panel = panel.child(command_button(
+            "Kiểm tra trạng thái phiếu",
+            self.busy,
+            ButtonAction::ReconcileDuty,
+            cx,
+        ));
+        if self.pending_discard.is_some() {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(ui::tokens::ROSE_TEXT))
+                    .bg(rgb(ui::tokens::ROSE_SOFT))
+                    .p_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui::tokens::ROSE_TEXT))
+                            .child("Bỏ thay đổi chưa gửi?"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(command_button(
+                                "Xác nhận",
+                                self.busy,
+                                ButtonAction::ConfirmDiscardDuty,
+                                cx,
+                            ))
+                            .child(command_button(
+                                "Hủy",
+                                self.busy,
+                                ButtonAction::CancelDiscardDuty,
+                                cx,
+                            )),
+                    ),
+            );
+        }
+        panel.into_any_element()
+    }
+
     fn render_schedule(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let show_duty_queue = self.user.as_ref().is_some_and(|user| user.role == "co_do");
-        let duty_queue_panel = show_duty_queue.then(|| self.render_duty_queue(cx));
         let selected_week = self
             .weeks
             .iter()
@@ -1758,7 +3496,6 @@ impl DesktopApp {
                                             }),
                                     ),
                             )
-                            .when_some(duty_queue_panel, |sidebar, queue| sidebar.child(queue))
                             .child(
                                 div()
                                     .flex_1()
@@ -1831,6 +3568,8 @@ impl Render for DesktopApp {
             Screen::Login => self.render_login(window, cx),
             Screen::ChangePassword => self.render_password_change(window, cx),
             Screen::ChangePin => self.render_pin_change(window, cx),
+            Screen::DutyDashboard => codo_dashboard::render(self, cx),
+            Screen::DutyDetail => self.render_duty_detail(cx),
             Screen::Schedule => self.render_schedule(window, cx),
         }
     }
@@ -1933,13 +3672,260 @@ fn duty_status_label(status: DutyQueueStatus) -> &'static str {
     }
 }
 
+fn status_badge(label: impl Into<String>, foreground: u32, background: u32) -> AnyElement {
+    div()
+        .rounded_full()
+        .bg(rgb(background))
+        .px_3()
+        .py_1()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(foreground))
+        .child(label.into())
+        .into_any_element()
+}
+
+fn score_card(label: &'static str, score: f64, color: u32) -> AnyElement {
+    div()
+        .rounded_lg()
+        .bg(rgb(ui::tokens::PAGE))
+        .p_3()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(ui::tokens::TEXT_MUTED))
+                .child(label),
+        )
+        .child(
+            div()
+                .mt_1()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color))
+                .child(format_score(score)),
+        )
+        .into_any_element()
+}
+
+fn section_heading(text: &'static str) -> AnyElement {
+    div()
+        .text_lg()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(ui::tokens::TEXT))
+        .child(text)
+        .into_any_element()
+}
+
+fn score_metric(label: &'static str, score: f64, color: u32) -> AnyElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(ui::tokens::TEXT_MUTED))
+                .child(format!("{label}:")),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(color))
+                .child(format_score(score)),
+        )
+        .into_any_element()
+}
+
+fn format_score(score: f64) -> String {
+    if (score - score.round()).abs() < 0.05 {
+        format!("{score:+.0}")
+    } else {
+        format!("{score:+.1}")
+    }
+}
+
+fn weekday_label(date: &str) -> &'static str {
+    let mut parts = date.split('-').filter_map(|part| part.parse::<i64>().ok());
+    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return "";
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return "";
+    }
+    let (year, month) = if month < 3 {
+        (year - 1, month + 12)
+    } else {
+        (year, month)
+    };
+    let zeller = (day + 13 * (month + 1) / 5 + year + year / 4 - year / 100 + year / 400)
+        .rem_euclid(7) as usize;
+    [
+        "Thứ 7",
+        "Chủ nhật",
+        "Thứ 2",
+        "Thứ 3",
+        "Thứ 4",
+        "Thứ 5",
+        "Thứ 6",
+    ][zeller]
+}
+
+fn signature_svg(strokes: &[Vec<(f32, f32)>]) -> Option<String> {
+    strokes
+        .iter()
+        .any(|stroke| stroke.len() >= 2)
+        .then(|| signature_svg_data(strokes))
+}
+
+fn duty_pin_matches(pin: &str, hash: &str) -> bool {
+    bcrypt::verify(pin, hash).unwrap_or(false)
+}
+
+fn signature_svg_data(strokes: &[Vec<(f32, f32)>]) -> String {
+    let points = strokes.iter().flatten().copied().collect::<Vec<_>>();
+    if points.is_empty() {
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 600 240\"/>".into();
+    }
+    let min_x = points
+        .iter()
+        .map(|point| point.0)
+        .fold(f32::INFINITY, f32::min);
+    let max_x = points
+        .iter()
+        .map(|point| point.0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let min_y = points
+        .iter()
+        .map(|point| point.1)
+        .fold(f32::INFINITY, f32::min);
+    let max_y = points
+        .iter()
+        .map(|point| point.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let width = (max_x - min_x).max(1.0);
+    let height = (max_y - min_y).max(1.0);
+    let scale = (560.0 / width).min(200.0 / height);
+    let offset_x = (600.0 - width * scale) / 2.0;
+    let offset_y = (240.0 - height * scale) / 2.0;
+    let paths = strokes
+        .iter()
+        .filter(|stroke| !stroke.is_empty())
+        .map(|stroke| {
+            let points = stroke
+                .iter()
+                .enumerate()
+                .map(|(index, (x, y))| {
+                    let command = if index == 0 { "M" } else { "L" };
+                    format!(
+                        "{command} {:.1} {:.1}",
+                        offset_x + (x - min_x) * scale,
+                        offset_y + (y - min_y) * scale
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!("<path d=\"{points}\"/>")
+        })
+        .collect::<String>();
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"600\" height=\"240\" viewBox=\"0 0 600 240\"><g fill=\"none\" stroke=\"#0f172a\" stroke-width=\"4\" stroke-linecap=\"round\" stroke-linejoin=\"round\">{paths}</g></svg>"
+    )
+}
+
+fn server_receipt_label(operation: &DutyOperation) -> Option<String> {
+    let receipt = operation.server_receipt.as_ref()?;
+    ["session_id", "id", "signature_id"]
+        .into_iter()
+        .find_map(|key| {
+            receipt
+                .get(key)
+                .and_then(serde_json::Value::as_i64)
+                .map(|id| format!("{key} {id}"))
+        })
+}
+
+fn server_session_id(operation: &DutyOperation) -> Option<i64> {
+    let receipt = operation.server_receipt.as_ref()?;
+    receipt
+        .get("session_id")
+        .or_else(|| receipt.get("id"))
+        .and_then(serde_json::Value::as_i64)
+}
+
+fn client_id_for_session(
+    operations: &[DutyOperation],
+    session_id: i64,
+    date: &str,
+    duty_class: &str,
+) -> Option<uuid::Uuid> {
+    operations
+        .iter()
+        .find(|operation| {
+            operation.kind == edp_core::DutyOperationKind::CreateSession
+                && (server_session_id(operation) == Some(session_id)
+                    || operation
+                        .payload
+                        .get("date")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(date)
+                        && operation
+                            .payload
+                            .get("duty_class")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(duty_class))
+        })
+        .map(|operation| operation.client_id)
+}
+
+fn chrono_free_timestamp() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    format!("{millis:020}")
+}
+
+struct NewDutyOperation<'a> {
+    client_id: uuid::Uuid,
+    owner_class: &'a str,
+    generation: DutyGenerationEnvelope,
+    kind: edp_core::DutyOperationKind,
+    payload: serde_json::Value,
+    attachment_ids: Vec<uuid::Uuid>,
+    sequence: u64,
+    created_at: &'a str,
+}
+
+fn new_duty_operation(input: NewDutyOperation<'_>) -> DutyOperation {
+    DutyOperation {
+        id: uuid::Uuid::new_v4(),
+        client_id: input.client_id,
+        owner_class: input.owner_class.to_owned(),
+        generation: Some(input.generation),
+        kind: input.kind,
+        sequence: Some(input.sequence),
+        created_at: input.created_at.to_owned(),
+        payload: input.payload,
+        attachment_ids: input.attachment_ids,
+        status: DutyQueueStatus::Pending,
+        retry_count: 0,
+        next_attempt_at_ms: 0,
+        last_error: None,
+        server_receipt: None,
+        failure_class: None,
+        failure_disposition: None,
+        completed_at: None,
+    }
+}
+
 fn duty_kind_label(kind: edp_core::DutyOperationKind) -> &'static str {
     match kind {
-        edp_core::DutyOperationKind::CreateSession => "Tạo phiên",
+        edp_core::DutyOperationKind::CreateSession => "Tạo Phiếu trực",
         edp_core::DutyOperationKind::AddViolation => "Thêm vi phạm",
         edp_core::DutyOperationKind::UpdateViolation => "Sửa vi phạm",
         edp_core::DutyOperationKind::DeleteViolation => "Xóa vi phạm",
-        edp_core::DutyOperationKind::UploadEvidence => "Tải ảnh minh chứng",
+        edp_core::DutyOperationKind::UploadEvidence => "Thêm ảnh minh chứng",
         edp_core::DutyOperationKind::DeleteEvidence => "Xóa ảnh minh chứng",
         edp_core::DutyOperationKind::Sign => "Ký xác nhận",
     }
@@ -1998,6 +3984,8 @@ fn handle_button(
 ) {
     match action {
         ButtonAction::Landing => this.navigate(Screen::Landing, window, cx),
+        ButtonAction::Dashboard => this.navigate(Screen::DutyDashboard, window, cx),
+        ButtonAction::BackToDashboard => this.navigate(Screen::DutyDashboard, window, cx),
         ButtonAction::Schedule => this.navigate(Screen::Schedule, window, cx),
         ButtonAction::LoginScreen => this.navigate(Screen::Login, window, cx),
         ButtonAction::Login => this.login(window, cx),
@@ -2005,6 +3993,88 @@ fn handle_button(
         ButtonAction::ChangePassword => this.change_password(cx),
         ButtonAction::ChangePin => this.change_pin(cx),
         ButtonAction::ReloadSchedule => this.load_schedule(cx),
+        ButtonAction::QueueViolation => {
+            this.queue_violation_from_form(edp_core::DutyOperationKind::AddViolation, cx)
+        }
+        ButtonAction::UpdateViolation => {
+            this.queue_violation_from_form(edp_core::DutyOperationKind::UpdateViolation, cx)
+        }
+        ButtonAction::QueueSign => {
+            if this.queue_signature(cx) {
+                this.duty_sign_modal_open = false;
+            }
+        }
+        ButtonAction::ClearSignature => {
+            this.signature_strokes.clear();
+            this.signature_drawing = false;
+            this.duty_signature_pin
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+        }
+        ButtonAction::CancelViolationEdit => {
+            this.duty_selected_violation = None;
+            this.duty_rule_id
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            this.duty_quantity
+                .update(cx, |input, cx| input.set_value("1", window, cx));
+            this.duty_note
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+        }
+        ButtonAction::QueueEvidence => {
+            this.queue_file_operation(edp_core::DutyOperationKind::UploadEvidence, cx);
+            this.duty_evidence_modal_open = false;
+        }
+        ButtonAction::ReloadDutyDetail => {
+            if let Some(session_id) = this.duty_selected_session {
+                this.load_duty_detail(session_id, cx);
+            }
+        }
+        ButtonAction::CloseRuleSelector => {
+            this.duty_rule_selector_open = false;
+            cx.notify();
+        }
+        ButtonAction::OpenEvidenceModal => {
+            this.duty_evidence_modal_open = true;
+            cx.notify();
+        }
+        ButtonAction::CloseEvidenceModal => {
+            this.duty_evidence_modal_open = false;
+            cx.notify();
+        }
+        ButtonAction::BrowseEvidence => {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("Ảnh minh chứng", &["jpg", "jpeg", "png", "webp"])
+                .pick_file()
+            {
+                this.duty_file_path.update(cx, |input, cx| {
+                    input.set_value(path.to_string_lossy().into_owned(), window, cx)
+                });
+                cx.notify();
+            }
+        }
+        ButtonAction::OpenSignModal => {
+            this.duty_sign_modal_open = true;
+            cx.notify();
+        }
+        ButtonAction::CloseSignModal => {
+            this.duty_sign_modal_open = false;
+            cx.notify();
+        }
+        ButtonAction::ConfirmDeleteEvidence => {
+            if let Some(image_id) = this.pending_evidence_delete.take() {
+                this.queue_duty_operation(
+                    edp_core::DutyOperationKind::DeleteEvidence,
+                    serde_json::json!({"image_id": image_id}),
+                    Vec::new(),
+                    cx,
+                );
+            }
+        }
+        ButtonAction::CancelDeleteEvidence => {
+            this.pending_evidence_delete = None;
+            cx.notify();
+        }
         ButtonAction::ReconcileDuty => this.reconcile_duty(cx),
         ButtonAction::SyncDutyQueue => this.sync_duty_queue(cx),
         ButtonAction::ConfirmDiscardDuty => this.discard_quarantined_duty(cx),
@@ -2193,6 +4263,21 @@ fn load_or_create_installation_id(config_dir: &std::path::Path) -> Result<String
     }
 }
 
+fn load_pin_attempts(path: &std::path::Path) -> HashMap<String, (u8, u128)> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn save_pin_attempts(
+    path: &std::path::Path,
+    attempts: &HashMap<String, (u8, u128)>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(attempts).map_err(|error| error.to_string())?;
+    fs::write(path, bytes).map_err(|error| error.to_string())
+}
+
 fn main() {
     let base_url =
         std::env::var("EDP_API_BASE_URL").unwrap_or_else(|_| "http://127.0.0.1:3000/api".into());
@@ -2204,6 +4289,7 @@ fn main() {
     let installation_id = load_or_create_installation_id(&config_dir)
         .expect("could not load or create desktop installation ID");
     let duty_store = FileDutyOperationStore::new(config_dir.join("duty-operations.json"));
+    let pin_state_path = config_dir.join("duty-pin-attempts.json");
     let api = ApiClient::new(&base_url, sessions)
         .expect("EDP_API_BASE_URL must be an HTTP(S) URL")
         .with_duty_attachment_store(Arc::new(duty_store.clone()));
@@ -2220,6 +4306,7 @@ fn main() {
             let api = api.clone();
             let installation_id = installation_id.clone();
             let duty_store = duty_store.clone();
+            let pin_state_path = pin_state_path.clone();
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -2230,8 +4317,16 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    let view =
-                        cx.new(|cx| DesktopApp::new(api, installation_id, duty_store, window, cx));
+                    let view = cx.new(|cx| {
+                        DesktopApp::new(
+                            api,
+                            installation_id,
+                            duty_store,
+                            pin_state_path,
+                            window,
+                            cx,
+                        )
+                    });
                     view.update(cx, |view, cx| view.restore_session(cx));
                     view
                 },
@@ -2244,6 +4339,34 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_svg_is_empty_without_a_drawn_stroke_and_preserves_points() {
+        assert!(signature_svg(&[vec![(10.0, 12.0)]]).is_none());
+        let svg = signature_svg(&[vec![(10.0, 12.0), (20.0, 22.0)]])
+            .expect("two points should make a signature");
+        assert!(svg.contains("viewBox=\"0 0 600 240\""));
+        assert!(svg.contains("<path d=\"M 200.0 20.0 L 400.0 220.0\"/>"));
+    }
+
+    #[test]
+    fn duty_pin_matches_bootstrap_bcrypt_hash() {
+        let hash = bcrypt::hash("123456", 4).unwrap();
+        assert!(duty_pin_matches("123456", &hash));
+        assert!(!duty_pin_matches("123455", &hash));
+    }
+
+    #[test]
+    fn pin_attempt_state_persists_per_duty_class() {
+        let path =
+            std::env::temp_dir().join(format!("edp-pin-state-{}.json", uuid::Uuid::new_v4()));
+        let attempts = HashMap::from([("11A2".to_owned(), (3, 1234))]);
+
+        save_pin_attempts(&path, &attempts).unwrap();
+
+        assert_eq!(load_pin_attempts(&path), attempts);
+        let _ = fs::remove_file(path);
+    }
 
     #[test]
     fn assignments_follow_web_class_number_order_within_a_grade() {
@@ -2321,6 +4444,7 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            server_receipt: None,
             failure_class: None,
             failure_disposition: None,
             completed_at: None,

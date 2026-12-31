@@ -273,6 +273,8 @@ pub struct DutyOperation {
     pub next_attempt_at_ms: u64,
     pub last_error: Option<String>,
     #[serde(default)]
+    pub server_receipt: Option<serde_json::Value>,
+    #[serde(default)]
     pub failure_class: Option<DutyFailureClass>,
     #[serde(default)]
     pub failure_disposition: Option<DutyFailureDisposition>,
@@ -443,6 +445,7 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            server_receipt: None,
             failure_class: None,
             failure_disposition: None,
             completed_at: None,
@@ -579,12 +582,14 @@ mod tests {
         object.remove("generation");
         object.remove("failure_class");
         object.remove("failure_disposition");
+        object.remove("server_receipt");
 
         let legacy: DutyOperation = serde_json::from_value(value).unwrap();
 
         assert!(legacy.generation.is_none());
         assert!(legacy.failure_class.is_none());
         assert!(legacy.failure_disposition.is_none());
+        assert!(legacy.server_receipt.is_none());
     }
 
     #[test]

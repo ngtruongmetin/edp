@@ -4,7 +4,8 @@ use std::{
 };
 
 use edp_application::{
-    DutyAttachmentError, DutyAttachmentStore, DutyOperationGateway, GatewayError, PortFuture,
+    DutyAttachmentError, DutyAttachmentStore, DutyGatewayReceipt, DutyOperationGateway,
+    GatewayError, PortFuture,
 };
 use edp_core::{DutyOperation, DutyOperationKind, ScheduleWeek};
 use reqwest::{Client, StatusCode, header};
@@ -63,6 +64,7 @@ impl SessionStore for MemorySessionStore {
 pub struct ApiClient {
     base_url: String,
     client: Client,
+    runtime: Arc<tokio::runtime::Runtime>,
     sessions: Arc<dyn SessionStore>,
     attachments: Option<Arc<dyn DutyAttachmentStore>>,
 }
@@ -117,6 +119,15 @@ pub struct DutyBootstrap {
     pub generation: u64,
     pub generation_capability: String,
     pub installation_id: String,
+    #[serde(default)]
+    pub committees: Vec<DutyCommittee>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct DutyCommittee {
+    pub class_name: String,
+    #[serde(default)]
+    pub pin_hash: String,
 }
 
 #[derive(Serialize)]
@@ -134,6 +145,8 @@ struct OperationStatusResponse {
 struct CompletedOperation {
     operation_id: uuid::Uuid,
     operation_type: String,
+    #[serde(default)]
+    response: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -151,9 +164,16 @@ impl ApiClient {
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(0)
             .build()?;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| ApiError::Runtime(error.to_string()))?,
+        );
         Ok(Self {
             base_url: base_url.to_owned(),
             client,
+            runtime,
             sessions,
             attachments: None,
         })
@@ -259,7 +279,27 @@ impl ApiClient {
         self.send(response).await
     }
 
-    async fn submit_duty(&self, operation: &DutyOperation) -> Result<(), GatewayError> {
+    pub async fn duty_week(&self, week_id: i64) -> Result<serde_json::Value, ApiError> {
+        self.get(&format!("/duty/co_do/week/{week_id}")).await
+    }
+
+    pub async fn duty_session(&self, session_id: i64) -> Result<serde_json::Value, ApiError> {
+        self.get(&format!("/duty/my/session/{session_id}")).await
+    }
+
+    pub async fn duty_evidence(&self, session_id: i64) -> Result<serde_json::Value, ApiError> {
+        self.get(&format!("/duty/session/{session_id}/evidences"))
+            .await
+    }
+
+    pub async fn duty_rules(&self) -> Result<Vec<serde_json::Value>, ApiError> {
+        self.get("/rules").await
+    }
+
+    async fn submit_duty(
+        &self,
+        operation: &DutyOperation,
+    ) -> Result<DutyGatewayReceipt, GatewayError> {
         let generation = operation.generation.as_ref().ok_or_else(|| {
             GatewayError::generation_closed("Duty operation has no verified generation.")
         })?;
@@ -298,14 +338,23 @@ impl ApiClient {
             )
             .header("x-generation-capability", &generation.generation_capability)
             .header("x-installation-id", &generation.installation_id);
-        let response = request
-            .send()
+        let response = self
+            .runtime
+            .spawn(async move { request.send().await })
             .await
+            .map_err(|error| GatewayError::retryable(error.to_string()))?
             .map_err(|error| GatewayError::retryable(error.to_string()))?;
         self.capture_cookie(&response)
             .map_err(|error| GatewayError::retryable(error.to_string()))?;
         if response.status().is_success() {
-            return Ok(());
+            let receipt = response
+                .json::<serde_json::Value>()
+                .await
+                .unwrap_or_default();
+            return Ok(DutyGatewayReceipt {
+                operation_id: operation.id,
+                response: receipt,
+            });
         }
         let status = response.status();
         let value = response
@@ -426,7 +475,7 @@ impl ApiClient {
     async fn reconcile_duty_operations(
         &self,
         operations: &[DutyOperation],
-    ) -> Result<Vec<uuid::Uuid>, GatewayError> {
+    ) -> Result<Vec<DutyGatewayReceipt>, GatewayError> {
         let candidates = operations
             .iter()
             .filter(|operation| {
@@ -464,7 +513,10 @@ impl ApiClient {
                 if item.operation_type != duty_operation_type(operation.kind) {
                     continue;
                 }
-                completed.push(item.operation_id);
+                completed.push(DutyGatewayReceipt {
+                    operation_id: item.operation_id,
+                    response: item.response,
+                });
             }
         }
         Ok(completed)
@@ -482,7 +534,11 @@ impl ApiClient {
         {
             request = request.header(header::COOKIE, cookie);
         }
-        let response = request.send().await?;
+        let response = self
+            .runtime
+            .spawn(async move { request.send().await })
+            .await
+            .map_err(|error| ApiError::Runtime(error.to_string()))??;
         self.capture_cookie(&response)?;
         self.decode(response).await
     }
@@ -571,14 +627,14 @@ impl DutyOperationGateway for ApiClient {
     fn submit<'a>(
         &'a self,
         operation: &'a DutyOperation,
-    ) -> PortFuture<'a, Result<(), GatewayError>> {
+    ) -> PortFuture<'a, Result<DutyGatewayReceipt, GatewayError>> {
         Box::pin(self.submit_duty(operation))
     }
 
     fn reconcile_completed<'a>(
         &'a self,
         operations: &'a [DutyOperation],
-    ) -> PortFuture<'a, Result<Vec<uuid::Uuid>, GatewayError>> {
+    ) -> PortFuture<'a, Result<Vec<DutyGatewayReceipt>, GatewayError>> {
         Box::pin(self.reconcile_duty_operations(operations))
     }
 }
@@ -694,6 +750,7 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            server_receipt: None,
             failure_class: None,
             failure_disposition: None,
             completed_at: None,
@@ -781,6 +838,22 @@ mod tests {
     }
 
     #[test]
+    fn operation_status_receipt_response_is_preserved() {
+        let operation_id = uuid::Uuid::new_v4();
+        let response: OperationStatusResponse = serde_json::from_value(serde_json::json!({
+            "completed": [{
+                "operation_id": operation_id,
+                "operation_type": "upload_evidence",
+                "response": {"success": true, "id": 42, "url": "/api/duty/evidence/42/file"}
+            }]
+        }))
+        .unwrap();
+
+        assert_eq!(response.completed[0].operation_id, operation_id);
+        assert_eq!(response.completed[0].response["id"], 42);
+    }
+
+    #[test]
     fn public_class_and_account_profile_payloads_deserialize() {
         let classes: Vec<ClassOption> = serde_json::from_value(serde_json::json!([
             { "id": 12, "name": "10A1" },
@@ -803,6 +876,29 @@ mod tests {
     }
 
     #[test]
+    fn duty_bootstrap_preserves_committee_pin_hashes() {
+        let bootstrap: DutyBootstrap = serde_json::from_value(serde_json::json!({
+            "owner_class": "12A1",
+            "school_year_id": 4,
+            "generation": 8,
+            "generation_capability": "capability",
+            "installation_id": "installation",
+            "committees": [{
+                "account_id": 19,
+                "class_id": 11,
+                "class_name": "11A2",
+                "pin_hash": "$2b$12$hash",
+                "pin_version": 1
+            }]
+        }))
+        .unwrap();
+
+        assert_eq!(bootstrap.committees.len(), 1);
+        assert_eq!(bootstrap.committees[0].class_name, "11A2");
+        assert_eq!(bootstrap.committees[0].pin_hash, "$2b$12$hash");
+    }
+
+    #[test]
     fn duty_operation_adapter_preserves_operation_payload_and_route() {
         let operation = DutyOperation {
             id: uuid::Uuid::new_v4(),
@@ -818,6 +914,7 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            server_receipt: None,
             failure_class: None,
             failure_disposition: None,
             completed_at: None,

@@ -46,14 +46,20 @@ pub trait DutyOperationGateway: Send + Sync {
     fn submit<'a>(
         &'a self,
         operation: &'a DutyOperation,
-    ) -> PortFuture<'a, Result<(), GatewayError>>;
+    ) -> PortFuture<'a, Result<DutyGatewayReceipt, GatewayError>>;
 
     fn reconcile_completed<'a>(
         &'a self,
         _operations: &'a [DutyOperation],
-    ) -> PortFuture<'a, Result<Vec<uuid::Uuid>, GatewayError>> {
+    ) -> PortFuture<'a, Result<Vec<DutyGatewayReceipt>, GatewayError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DutyGatewayReceipt {
+    pub operation_id: uuid::Uuid,
+    pub response: serde_json::Value,
 }
 
 pub trait DutySyncClock: Send + Sync {
@@ -232,10 +238,10 @@ where
             .reconcile_completed(&operations)
             .await
             .map_err(|error| ApplicationError::Gateway(error.message))?;
-        for operation_id in reconciled {
+        for receipt in reconciled {
             let Some(mut operation) = operations
                 .iter()
-                .find(|operation| operation.id == operation_id)
+                .find(|operation| operation.id == receipt.operation_id)
                 .cloned()
             else {
                 continue;
@@ -243,6 +249,7 @@ where
             operation.mark_reconciled_completed(
                 self.clock.timestamp().map_err(ApplicationError::Clock)?,
             )?;
+            operation.server_receipt = Some(receipt.response);
             self.store
                 .save_operation(&operation)
                 .await
@@ -300,7 +307,8 @@ where
             outcome.attempted += 1;
 
             match self.gateway.submit(&operation).await {
-                Ok(()) => {
+                Ok(receipt) => {
+                    operation.server_receipt = Some(receipt.response);
                     operation
                         .mark_completed(self.clock.timestamp().map_err(ApplicationError::Clock)?)?;
                     self.store
@@ -488,7 +496,7 @@ mod tests {
         fn submit<'a>(
             &'a self,
             operation: &'a DutyOperation,
-        ) -> PortFuture<'a, Result<(), GatewayError>> {
+        ) -> PortFuture<'a, Result<DutyGatewayReceipt, GatewayError>> {
             Box::pin(async move {
                 self.events
                     .lock()
@@ -496,7 +504,10 @@ mod tests {
                     .push(format!("submit:{}", operation.id));
                 let mut failures = self.failures.lock().unwrap();
                 let Some(position) = failures.iter().position(|(id, _)| *id == operation.id) else {
-                    return Ok(());
+                    return Ok(DutyGatewayReceipt {
+                        operation_id: operation.id,
+                        response: serde_json::json!({"success": true}),
+                    });
                 };
                 Err(failures.remove(position).1)
             })
@@ -505,8 +516,19 @@ mod tests {
         fn reconcile_completed<'a>(
             &'a self,
             _: &'a [DutyOperation],
-        ) -> PortFuture<'a, Result<Vec<Uuid>, GatewayError>> {
-            Box::pin(async move { Ok(self.server_completed.lock().unwrap().clone()) })
+        ) -> PortFuture<'a, Result<Vec<DutyGatewayReceipt>, GatewayError>> {
+            Box::pin(async move {
+                Ok(self
+                    .server_completed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|id| DutyGatewayReceipt {
+                        operation_id: *id,
+                        response: serde_json::json!({"success": true, "id": 42}),
+                    })
+                    .collect())
+            })
         }
     }
 
@@ -542,6 +564,7 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            server_receipt: None,
             failure_class: None,
             failure_disposition: None,
             completed_at: None,
@@ -613,6 +636,12 @@ mod tests {
                 .iter()
                 .all(|item| item.status == DutyQueueStatus::Completed)
         );
+        assert!(
+            store
+                .snapshot()
+                .iter()
+                .all(|item| item.server_receipt == Some(serde_json::json!({"success": true})))
+        );
     }
 
     #[test]
@@ -630,6 +659,10 @@ mod tests {
         assert_eq!(outcome.completed, 1);
         assert_eq!(outcome.attempted, 0);
         assert_eq!(store.snapshot()[0].status, DutyQueueStatus::Completed);
+        assert_eq!(
+            store.snapshot()[0].server_receipt,
+            Some(serde_json::json!({"success": true, "id": 42}))
+        );
         assert!(
             !store
                 .events()

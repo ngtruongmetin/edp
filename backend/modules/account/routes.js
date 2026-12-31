@@ -34,7 +34,7 @@ router.post("/change-password", requireLogin, (req, res) => {
 
   if (role === "admin") {
     if (!username) {
-      return res.status(401).json({ error: "Khong co thong tin tai khoan" })
+      return res.status(401).json({ error: "Không có thông tin tài khoản " })
     }
 
     db.get(

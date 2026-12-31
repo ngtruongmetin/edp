@@ -128,7 +128,7 @@ impl DutyOperationGateway for FakeGateway {
     fn submit<'a>(
         &'a self,
         operation: &'a DutyOperation,
-    ) -> PortFuture<'a, Result<(), GatewayError>> {
+    ) -> PortFuture<'a, Result<super::DutyGatewayReceipt, GatewayError>> {
         Box::pin(async move {
             self.calls.lock().unwrap().push(operation.id);
             let status = self
@@ -163,7 +163,10 @@ impl DutyOperationGateway for FakeGateway {
 
             match self.failures.lock().unwrap().remove(&operation.id) {
                 Some(error) => Err(error),
-                None => Ok(()),
+                None => Ok(super::DutyGatewayReceipt {
+                    operation_id: operation.id,
+                    response: serde_json::json!({"success": true}),
+                }),
             }
         })
     }
@@ -227,6 +230,7 @@ fn operation(client_id: Uuid, sequence: u64, due_at: u64) -> DutyOperation {
         retry_count: 0,
         next_attempt_at_ms: due_at,
         last_error: None,
+        server_receipt: None,
         failure_class: None,
         failure_disposition: None,
         completed_at: None,

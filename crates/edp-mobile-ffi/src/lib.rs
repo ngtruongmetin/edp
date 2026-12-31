@@ -136,6 +136,7 @@ mod tests {
             retry_count: 0,
             next_attempt_at_ms: 0,
             last_error: None,
+            server_receipt: None,
             failure_class: None,
             failure_disposition: None,
             completed_at: None,

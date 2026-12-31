@@ -91,6 +91,15 @@ test("PostgreSQL lifecycle share lock drains a mutation and serializes duplicate
     assert.equal(afterCutoff.rows[0].count, 1)
 
     await pool.query(`UPDATE ${schema}.school_year_lifecycle SET state='ACTIVE', generation=2, maintenance=FALSE WHERE singleton_id=1`)
+    await assert.rejects(
+      withSchoolYearGenerationFence(scopedPool, envelope, async (client) => {
+        await client.query(`INSERT INTO mutation_results (generation) VALUES (1)`)
+      }),
+      (error) => error.code === "GENERATION_CLOSED",
+    )
+    const afterStaleGeneration = await pool.query(`SELECT COUNT(*)::int AS count FROM ${schema}.mutation_results`)
+    assert.equal(afterStaleGeneration.rows[0].count, 1)
+
     const retryEnvelope = {
       school_year_id: 4,
       generation: 2,
