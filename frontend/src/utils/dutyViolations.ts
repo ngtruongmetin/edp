@@ -14,3 +14,7 @@ export function violationQuantityLabel(violation: DutyScoringViolation) {
   if (!effective) return `x${violation.quantity || 0} - Đã miễn trừ`
   return `x${effective} còn hiệu lực, đã miễn trừ ${exempted}`
 }
+
+export function totalDutyScore(violationScore: number, bonusPoints: number) {
+  return Number((violationScore + bonusPoints).toFixed(1))
+}

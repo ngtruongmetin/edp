@@ -431,7 +431,7 @@ function weekBreakdowns(weekId, cb) {
             WHEN COALESCE(vb.violation_sum, 0) < 0 THEN -COALESCE(vb.violation_sum, 0)
             ELSE 0
           END as minus_points,
-          (? + COALESCE(db.daily_points, 0) + COALESCE(wb.weekly_points, 0) + COALESCE(vb.violation_sum, 0)) as total_score,
+          ROUND((? + COALESCE(db.daily_points, 0) + COALESCE(wb.weekly_points, 0) + COALESCE(vb.violation_sum, 0))::numeric, 1)::double precision as total_score,
           db.min_score as min_score,
           wb.reason as weekly_reason
         FROM class_list cl
@@ -2527,7 +2527,7 @@ function aggregateSessions(whereSql, params, cb) {
         COALESCE(ds.confirmation_method, CASE WHEN ds.photo_path IS NOT NULL THEN 'legacy_photo' WHEN EXISTS (SELECT 1 FROM duty_revision_logs log WHERE log.session_id = s.id AND log.action = 'sign:admin') THEN 'admin_override' ELSE 'legacy_unknown' END) as confirmation_method,
         ${effectiveViolationScoreSql("v", "r")} as violation_score,
         COALESCE(MAX(b.points), 0) as bonus_points,
-        ${effectiveViolationScoreSql("v", "r")} + COALESCE(MAX(b.points), 0) as total_score
+        ROUND((${effectiveViolationScoreSql("v", "r")} + COALESCE(MAX(b.points), 0))::numeric, 1)::double precision as total_score
       FROM duty_sessions s
       LEFT JOIN duty_violations v
         ON v.session_id = s.id

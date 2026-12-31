@@ -512,7 +512,7 @@ export default function CoDoDashboard() {
                       0,
                     )
                     const bonus = Number(detail.session?.bonus_points || 0)
-                    const total = vio + bonus
+                    const total = totalDutyScore(vio, bonus)
                     return (
                       <div className="grid grid-cols-3 gap-2">
                         <div className="rounded-2xl bg-slate-50 p-3">

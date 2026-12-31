@@ -249,8 +249,14 @@ RETURNS TABLE(red_class TEXT, duty_class TEXT)
 LANGUAGE SQL STABLE AS $$
   WITH latest AS (
     SELECT assignments FROM schedule_assignment_versions
-    WHERE week_id = p_week_id AND effective_date <= p_date
-    ORDER BY effective_date DESC, id DESC LIMIT 1
+    WHERE week_id = p_week_id
+      -- Keep past dates historical; current and future views use the newest saved version.
+      AND (effective_date <= p_date OR p_date >= CURRENT_DATE::TEXT)
+    ORDER BY
+      CASE WHEN p_date >= CURRENT_DATE::TEXT THEN id END DESC,
+      effective_date DESC,
+      id DESC
+    LIMIT 1
   )
   SELECT item->>'red_class', item->>'duty_class'
   FROM latest CROSS JOIN LATERAL jsonb_array_elements(latest.assignments) item
