@@ -13,14 +13,27 @@ const {
   DUTY_EVIDENCE_MAX_BYTES,
   DUTY_EVIDENCE_TYPES,
   DUTY_SIGNATURE_DIRECTORY,
+  enqueueDutyFileDeletion,
+  inspectDutyFile,
+  registerDutyFile,
   sanitizeDutyEvidenceFileName,
   writeDutyImage,
 } = require("./dutyFiles")
 const { httpError } = require("./pinVerification")
 const SystemSettingService = require("../system-settings/service")
 const { effectiveViolationScoreSql } = require("../../utils/absenceEvidenceScoring")
+const { loadCurrentScoringRules } = require("../school-year-lifecycle/scoringSnapshot")
 const { getLimitedEditCategories } = require("../../utils/limitedEditCategories")
 const { statusForWeek } = require("../../utils/weekState")
+const {
+  assertGenerationEnvelope,
+  currentGenerationEnvelope,
+  GenerationFenceError,
+  generationFenceRequestContext,
+  signGenerationCapability,
+} = require("../../utils/schoolYearGenerationFence")
+const { withOfflineDutyTransaction } = require("./offlineGenerationWriter")
+const { materializeDateWithClient } = require("./materializer")
 
 const router = express.Router()
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
@@ -55,7 +68,7 @@ function parseSignatureInput(req) {
   return { svg: raw, width, height }
 }
 
-router.use(requireLogin, requireRole(["co_do"]))
+router.use(generationFenceRequestContext, requireLogin, requireRole(["co_do"]))
 router.use(async (req, res, next) => {
   try {
     const enabled = SystemSettingService.isEnabled(await SystemSettingService.get("offline_duty_enabled", "1"), true)
@@ -78,7 +91,7 @@ function handleRoute(handler) {
       await handler(req, res)
     } catch (error) {
       console.error("[duty/offline]", error)
-      res.status(error.status || 500).json({ error: error.message || "Không thể đồng bộ Phiếu trực." })
+      res.status(error.status || 500).json({ code: error.code, error: error.message || "Không thể đồng bộ Phiếu trực." })
     }
   }
 }
@@ -95,18 +108,11 @@ function uploadSingle(fieldName) {
 }
 
 async function transaction(work) {
-  const client = await pool.connect()
-  try {
-    await client.query("BEGIN")
-    const result = await work(client)
-    await client.query("COMMIT")
-    return result
-  } catch (error) {
-    await client.query("ROLLBACK")
-    throw error
-  } finally {
-    client.release()
-  }
+  return withOfflineDutyTransaction(pool, currentGenerationEnvelope(), work)
+}
+
+async function assertRequestGeneration() {
+  await assertGenerationEnvelope(pool, currentGenerationEnvelope())
 }
 
 async function getOwnedSession(client, clientId, redClass) {
@@ -246,9 +252,9 @@ function snapshotValidUntil(week) {
       : null
 }
 
-async function buildOfflineSnapshot(ownerClass) {
+async function buildOfflineSnapshot(ownerClass, installationId) {
   const now = time.now()
-  const [weekResult, classesResult, rulesResult] = await Promise.all([
+  const [weekResult, classesResult, lifecycleResult] = await Promise.all([
     pool.query(
       `
         SELECT id, week_number, start_date, end_date, start_datetime, end_datetime, status
@@ -276,8 +282,26 @@ async function buildOfflineSnapshot(ownerClass) {
         ORDER BY c.grade ASC, c.name ASC
       `,
     ),
-    pool.query(`SELECT id, category, name, score_delta FROM rules WHERE is_active = 1 ORDER BY category ASC, id ASC`),
+    pool.query(`SELECT state, active_school_year_id, generation, maintenance FROM school_year_lifecycle WHERE singleton_id = 1`),
   ])
+
+  const lifecycle = lifecycleResult.rows[0]
+  if (!lifecycle || lifecycle.state !== "ACTIVE" || lifecycle.maintenance) {
+    throw new GenerationFenceError("MAINTENANCE_MODE", "School year mutations are temporarily unavailable.", 503)
+  }
+  const scoringRules = await loadCurrentScoringRules(pool)
+  const schoolYearId = Number(lifecycle?.active_school_year_id || 0)
+  const generation = Number(lifecycle?.generation)
+  if (!schoolYearId || !UUID_PATTERN.test(String(installationId || ""))) {
+    throw new GenerationFenceError("GENERATION_REQUIRED", "A valid installation ID is required to bootstrap offline Duty.", 428)
+  }
+  const capability = schoolYearId
+    ? signGenerationCapability({ schoolYearId, generation, ownerClass, installationId })
+    : null
+  if (!capability) throw new GenerationFenceError("GENERATION_CAPABILITY_INVALID", "Server generation capability signing is unavailable.", 503)
+  const generationContext = capability
+    ? { school_year_id: schoolYearId, generation, generation_capability: capability, installation_id: installationId }
+    : null
 
   const rawWeek = weekResult.rows[0] || null
   const week = rawWeek ? { ...rawWeek, status: statusForWeek(rawWeek) } : null
@@ -306,11 +330,12 @@ async function buildOfflineSnapshot(ownerClass) {
   const versionedData = {
     version: 1,
     owner_class: ownerClass,
+    ...(generationContext || {}),
     week,
     assignments: assignmentsResult.rows,
     classes,
     committees,
-    rules: rulesResult.rows.map((row) => ({
+    rules: scoringRules.map((row) => ({
       id: Number(row.id),
       category: row.category,
       name: row.name,
@@ -328,7 +353,7 @@ async function buildOfflineSnapshot(ownerClass) {
 
 router.get("/manifest", handleRoute(async (req, res) => {
   const ownerClass = String(req.session.user.class_name || "").trim()
-  const snapshot = await buildOfflineSnapshot(ownerClass)
+  const snapshot = await buildOfflineSnapshot(ownerClass, req.get("x-installation-id"))
   res.set("Cache-Control", "no-store")
   res.json({
     version: snapshot.version,
@@ -337,12 +362,16 @@ router.get("/manifest", handleRoute(async (req, res) => {
     valid_until: snapshot.valid_until,
     owner_class: snapshot.owner_class,
     week_id: snapshot.week?.id || null,
+    school_year_id: snapshot.school_year_id,
+    generation: snapshot.generation,
+    generation_capability: snapshot.generation_capability,
+    installation_id: snapshot.installation_id,
   })
 }))
 
 router.get("/bootstrap", handleRoute(async (req, res) => {
   const ownerClass = String(req.session.user.class_name || "").trim()
-  const snapshot = await buildOfflineSnapshot(ownerClass)
+  const snapshot = await buildOfflineSnapshot(ownerClass, req.get("x-installation-id"))
   res.set("Cache-Control", "no-store")
   res.json(snapshot)
 }))
@@ -440,6 +469,7 @@ router.post("/sessions", handleRoute(async (req, res) => {
     if (!dutyClass) throw httpError(400, "Không có phân công trực.")
     if (dutyClass !== claimedDutyClass) throw httpError(409, "Lịch trực đã thay đổi; phiếu ngoại tuyến không khớp lớp được phân công. Liên hệ quản trị viên.")
 
+    await materializeDateWithClient(client, { weekId: week.id, date, redClass }, currentGenerationEnvelope())
     let sessionResult = await client.query(
       `
         INSERT INTO duty_sessions
@@ -484,8 +514,14 @@ router.post("/sessions/claim", handleRoute(async (req, res) => {
 
   const result = await transaction(async (client) => {
     const sessionResult = await client.query(
-      `SELECT id, client_id FROM duty_sessions WHERE id = $1 AND red_class = $2 LIMIT 1`,
-      [sessionId, redClass],
+      `SELECT s.id, s.client_id, s.week_id FROM duty_sessions s
+       JOIN schedule_weeks w ON w.id = s.week_id
+       JOIN months m ON m.id = w.month_id
+       JOIN semesters sem ON sem.id = m.semester_id
+       WHERE s.id = $1 AND s.red_class = $2
+         AND sem.school_year_id = $3 AND s.generation = $4
+       FOR SHARE OF w`,
+      [sessionId, redClass, currentGenerationEnvelope().school_year_id, currentGenerationEnvelope().generation],
     )
     const session = sessionResult.rows[0]
     if (!session) throw httpError(404, "Không tìm thấy Phiếu trực.")
@@ -629,12 +665,14 @@ router.post(
     const operationId = assertUuid(req.body.operation_id, "operation_id")
     if (!req.file) throw httpError(400, "Thiếu ảnh minh chứng.")
 
+    await assertRequestGeneration()
     const existing = await findCompletedOperation(pool, operationId, clientId, "upload_evidence", req.session.user.class_name)
     if (existing) return res.json(existing)
 
     let written
     try {
       written = await writeDutyImage(DUTY_EVIDENCE_DIRECTORY, "duty", req.file)
+      const inspectedFile = await inspectDutyFile(written.diskPath)
       const response = await transaction(async (client) => {
         const completed = await findCompletedOperation(client, operationId, clientId, "upload_evidence", req.session.user.class_name)
         if (completed) return completed
@@ -651,6 +689,7 @@ router.post(
           `,
           [session.id, written.fileName, sanitizeDutyEvidenceFileName(req.file.originalname), req.file.mimetype, req.file.size, Number(countResult.rows[0].count), time.now()],
         )
+        await registerDutyFile(client, inspectedFile, "duty_evidence_image", imageResult.rows[0].id, currentGenerationEnvelope())
         const result = { success: true, id: imageResult.rows[0].id, url: `/api/duty/evidence/${imageResult.rows[0].id}/file` }
         await markEdited(client, session, "offline:add_evidence", req.session.user, { file_name: req.file.originalname, byte_size: req.file.size, operation_id: operationId })
         await completeOperation(client, operationId, clientId, "upload_evidence", result)
@@ -669,22 +708,19 @@ router.post("/sessions/:clientId/evidences/delete", handleRoute(async (req, res)
   const operationId = assertUuid(req.body.operation_id, "operation_id")
   const imageId = Number(req.body.image_id || 0)
   if (!imageId) throw httpError(400, "Ảnh minh chứng không hợp lệ.")
-  let filePath = null
-
   const response = await transaction(async (client) => {
     const completed = await findCompletedOperation(client, operationId, clientId, "delete_evidence", req.session.user.class_name)
     if (completed) return completed
     const session = await getOwnedSession(client, clientId, req.session.user.class_name)
     await ensureWeekOpen(client, session.week_id)
     const imageResult = await client.query(`SELECT id, file_path FROM duty_evidence_images WHERE id = $1 AND session_id = $2 LIMIT 1`, [imageId, session.id])
-    filePath = imageResult.rows[0]?.file_path || null
+    if (imageResult.rows[0]) await enqueueDutyFileDeletion(client, "duty_evidence_image", imageId)
     await client.query(`DELETE FROM duty_evidence_images WHERE id = $1 AND session_id = $2`, [imageId, session.id])
     const result = { success: true, id: imageId }
     await markEdited(client, session, "offline:remove_evidence", req.session.user, { image_id: imageId, operation_id: operationId })
     await completeOperation(client, operationId, clientId, "delete_evidence", result)
     return result
   })
-  if (filePath) await fs.promises.rm(require("path").join(DUTY_EVIDENCE_DIRECTORY, require("path").basename(filePath)), { force: true })
   res.json(response)
 }))
 
@@ -696,6 +732,7 @@ router.post(
     const operationId = assertUuid(req.body.operation_id, "operation_id")
     const redClass = req.session.user.class_name
 
+    await assertRequestGeneration()
     const existing = await findCompletedOperation(pool, operationId, clientId, "sign", req.session.user.class_name)
     if (existing) return res.json(existing)
 
@@ -703,6 +740,7 @@ router.post(
     try {
       const signature = parseSignatureInput(req)
       if (req.file) written = await writeDutyImage(DUTY_SIGNATURE_DIRECTORY, "duty", req.file)
+      const inspectedPhoto = written ? await inspectDutyFile(written.diskPath) : null
       const response = await transaction(async (client) => {
         const completed = await findCompletedOperation(client, operationId, clientId, "sign", req.session.user.class_name)
         if (completed) return completed
@@ -725,6 +763,7 @@ router.post(
           `INSERT INTO duty_signatures (session_id, photo_path, signature_svg, signature_width, signature_height, confirmation_method, signed_at) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
           [session.id, photoPath, signature?.svg || null, signature?.width || null, signature?.height || null, confirmationMethod, signedAt],
         )
+        if (inspectedPhoto) await registerDutyFile(client, inspectedPhoto, "duty_signature", signatureResult.rows[0].id, currentGenerationEnvelope())
         const hash = await computeViolationHash(client, session.id)
         await client.query(
           `UPDATE duty_sessions SET status = 'signed', signed_at = $1, signed_snapshot_hash = $2 WHERE id = $3`,

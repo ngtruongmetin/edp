@@ -10,8 +10,10 @@ const requireRole = require("../../middleware/requireRole")
 const time = require("../../utils/time")
 const { mapDatabaseError, get, all, run, withTransaction } = require("../../utils/dbp")
 const SystemSettingService = require("../system-settings/service")
+const { generationFenceRequestContext } = require("../../utils/schoolYearGenerationFence")
 
 const router = express.Router()
+router.use(generationFenceRequestContext)
 const WEEKLY_GRADEBOOK_BONUS_REASON = "weekly_bonus:gradebook"
 
 function isAutomaticWeeklyBonusReason(reason) {

@@ -27,6 +27,7 @@ const shortcutItems = [
   { label: "Tổng kết học kỳ", hint: "Báo cáo học kỳ", path: "/admin/semester-summary" },
   { label: "Tổng kết năm học", hint: "Báo cáo năm học", path: "/admin/year-summary" },
   { label: "Cấu hình hệ thống", hint: "AI và tham số hệ thống", path: "/admin/system-settings" },
+  { label: "Vòng đời năm học", hint: "Preflight, maintenance và seed có kiểm soát", path: "/admin/school-year-lifecycle" },
 ]
 
 export default function AdminDashboard() {

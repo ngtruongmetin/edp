@@ -1,5 +1,11 @@
 const { Pool } = require("pg")
 const { loadEnv } = require("./env")
+const {
+  currentGenerationEnvelope,
+  currentRequestUsesServerGeneration,
+  withCurrentSchoolYearGenerationFence,
+  withSchoolYearGenerationFence,
+} = require("../utils/schoolYearGenerationFence")
 
 loadEnv()
 
@@ -30,6 +36,29 @@ function createPoolConfig() {
 }
 
 const pool = new Pool(createPoolConfig())
+const originalPoolQuery = pool.query.bind(pool)
+
+pool.query = function fencedPoolQuery(query, values, callback) {
+  const args = typeof values === "function" ? [] : (values === undefined ? [] : [values])
+  const done = typeof values === "function" ? values : callback
+  const envelope = currentGenerationEnvelope()
+  const sql = typeof query === "string" ? query : query?.text
+  if (!envelope || !/^\s*(INSERT|UPDATE|DELETE|MERGE|TRUNCATE)\b/i.test(String(sql || ""))) {
+    return done ? originalPoolQuery(query, ...args, done) : originalPoolQuery(query, ...args)
+  }
+
+  const result = currentRequestUsesServerGeneration()
+    ? withCurrentSchoolYearGenerationFence(pool, (client) => client.query(query, ...args))
+    : withSchoolYearGenerationFence(pool, {
+      school_year_id: envelope.school_year_id,
+      generation: envelope.generation,
+    }, (client) => client.query(query, ...args)).then((wrapped) => wrapped.response)
+  if (done) {
+    result.then((value) => done(null, value), (error) => done(error))
+    return undefined
+  }
+  return result
+}
 
 pool.on("error", (err) => {
   console.error("[database] unexpected pool error:", err.message)

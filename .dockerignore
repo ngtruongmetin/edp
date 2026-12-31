@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+**/node_modules
+**/target
+**/dist
+**/.tmp
+frontend/src/generated/edp-wasm
+*.local
+**/*.local

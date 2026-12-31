@@ -1,6 +1,7 @@
 const fs = require("fs")
 const path = require("path")
 const { pool } = require("../config/database")
+const { isSchoolYearReadyForWrites } = require("./schoolYearStartupGate")
 const { get, run } = require("./dbp")
 const { hashPin, isHashedPin } = require("./pinSecurity")
 
@@ -84,8 +85,9 @@ function getDefaultBaseUrl(provider) {
   return defaults[String(provider || "").trim().toLowerCase()] || ""
 }
 
-async function seedSystemSettings(now) {
+async function seedSystemSettings(now, { includeSchoolYear = true } = {}) {
   for (const setting of DEFAULT_SYSTEM_SETTINGS) {
+    if (!includeSchoolYear && setting.key === "school_year") continue
     await pool.query(
       `
         INSERT INTO system_settings (setting_key, setting_value, description, updated_at, updated_by)
@@ -293,10 +295,26 @@ async function migrateBanCanSuNaming() {
 }
 
 async function initDb() {
-  const schemaPath = path.join(__dirname, "..", "sql", "schema.postgresql.sql")
-  const schemaSql = fs.readFileSync(schemaPath, "utf8")
+  const client = await pool.connect()
+  let transactionOpen = false
+  try {
+    await client.query("BEGIN")
+    transactionOpen = true
+    const lifecycle = await client.query(`
+      SELECT state, maintenance
+      FROM school_year_lifecycle
+      WHERE singleton_id = 1
+      FOR SHARE
+    `)
+    if (!isSchoolYearReadyForWrites(lifecycle.rows[0])) {
+      const error = new Error("Database initialization is blocked unless the school year is ACTIVE and maintenance is disabled")
+      error.code = "SCHOOL_YEAR_MAINTENANCE"
+      throw error
+    }
 
-  await pool.query(schemaSql)
+    const schemaPath = path.join(__dirname, "..", "sql", "schema.postgresql.sql")
+    const schemaSql = fs.readFileSync(schemaPath, "utf8")
+    await pool.query(schemaSql)
 
   await migrateBanCanSuNaming()
 
@@ -419,6 +437,14 @@ async function initDb() {
   }
 
   await seedAiSettings(now)
+    await client.query("COMMIT")
+    transactionOpen = false
+  } catch (error) {
+    if (transactionOpen) await client.query("ROLLBACK").catch(() => {})
+    throw error
+  } finally {
+    client.release()
+  }
 }
 
 module.exports = initDb

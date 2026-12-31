@@ -32,12 +32,23 @@ const {
   DUTY_EVIDENCE_MAX_BYTES,
   DUTY_EVIDENCE_TYPES,
   DUTY_SIGNATURE_DIRECTORY,
+  enqueueDutyFileDeletion,
+  inspectDutyFile,
+  registerDutyFile,
   sanitizeDutyEvidenceFileName,
 } = require("./dutyFiles")
 const { verifyClassPin } = require("./pinVerification")
+const { sendFileWithDownloadLease } = require("../school-year-lifecycle/downloadReaderLease")
+const { ensureDailySessionsForDate, materializeDate } = require("./materializer")
+const {
+  beginFencedTransaction,
+  currentGenerationEnvelope,
+  generationFenceRequestContext,
+} = require("../../utils/schoolYearGenerationFence")
 
 const router = express.Router()
 const DUTY_SIGNATURE_MAX_BYTES = 1536 * 1024
+router.use(generationFenceRequestContext)
 router.use((req, res, next) => {
   syncAllWeekStatuses((error) => next(error || undefined))
 })
@@ -334,70 +345,6 @@ function isWeekClosed(weekId, cb) {
   syncWeekStatus(weekId, (err, week) => {
     if (err) return cb(err)
     cb(null, week?.status === WEEK_STATUSES.SUMMARIZED, week?.closed_at || null)
-  })
-}
-
-function ensureDailySessionsForDate({ weekId, date }, cb) {
-  if (!weekId || !date) return cb(null, { created: 0 })
-
-  // Insert for all assignments of the week, but only if missing for that red_class on that date.
-  const now = time.now()
-  db.serialize(() => {
-    db.run("BEGIN", (err) => {
-      if (err) return cb(err)
-      db.run(
-        `
-          INSERT INTO duty_sessions(week_id,date,red_class,duty_class,status,created_at)
-          SELECT
-            ? as week_id,
-            ? as date,
-            a.red_class,
-            a.duty_class,
-            'draft' as status,
-            ? as created_at
-          FROM (
-            SELECT item->>'red_class' AS red_class, item->>'duty_class' AS duty_class
-            FROM (
-              SELECT assignments
-              FROM schedule_assignment_versions
-              WHERE week_id=?
-              ORDER BY id DESC
-              LIMIT 1
-            ) latest
-            CROSS JOIN LATERAL jsonb_array_elements(latest.assignments) item
-            JOIN classes red ON red.name = item->>'red_class'
-            JOIN classes duty ON duty.name = item->>'duty_class'
-            UNION ALL
-            SELECT assignment.red_class, assignment.duty_class
-            FROM schedule_assignments assignment
-            WHERE assignment.week_id=?
-              AND NOT EXISTS (
-                SELECT 1 FROM schedule_assignment_versions WHERE week_id=?
-              )
-          ) a
-          WHERE NOT EXISTS (
-              SELECT 1
-              FROM duty_sessions s
-              WHERE s.week_id=?
-                AND s.date=?
-                AND s.red_class=a.red_class
-            )
-          ON CONFLICT (week_id, date, red_class) DO NOTHING
-        `,
-        [weekId, date, now, weekId, weekId, weekId, weekId, date],
-        function (err) {
-          if (err) {
-            db.run("ROLLBACK", () => cb(err))
-            return
-          }
-          const created = this.changes || 0
-          db.run("COMMIT", (err2) => {
-            if (err2) return cb(err2)
-            cb(null, { created })
-          })
-        },
-      )
-    })
   })
 }
 
@@ -2738,61 +2685,13 @@ router.post(
               return res.status(400).json({ error: "No assignment" })
             }
 
-            // Idempotent create: a class can only have one duty session per day.
-            db.get(
-              `
-      SELECT id
-      FROM duty_sessions
-      WHERE date=?
-        AND red_class=?
-        AND week_id=?
-      ORDER BY id DESC
-      LIMIT 1
-    `,
-              [today, redClass, week.id],
-              (err, existing) => {
-
-                if (err) {
-                  return res.status(500).json({ error: err.message })
-                }
-
-                if (existing?.id) {
-                  return res.json({
-                    success: true,
-                    existing: true,
-                    session_id: existing.id
-                  })
-                }
-
-                db.run(`
-        INSERT INTO duty_sessions
-        (week_id,date,red_class,duty_class,status,created_at)
-        VALUES(?,?,?,?,?,?)
-      `,
-                  [
-                    week.id,
-                    today,
-                    redClass,
-                    dutyClass,
-                    "draft",
-                    time.now()
-                  ],
-                  function (err) {
-
-                    if (err) {
-                      return res.status(500).json({ error: err.message })
-                    }
-
-                    res.json({
-                      success: true,
-                      existing: false,
-                      session_id: this.lastID
-                    })
-
-                  })
-
-              }
-            )
+            materializeDate({ weekId: week.id, date: today, redClass })
+              .then((result) => {
+                const session = result.sessions[0]
+                if (!session) return res.status(409).json({ error: "No duty session could be materialized" })
+                res.json({ success: true, existing: result.created === 0, session_id: session.id })
+              })
+              .catch((materializeError) => res.status(materializeError.status || 500).json({ error: materializeError.message }))
           }
         )
       })
@@ -3062,13 +2961,14 @@ router.post(
     let client = null
 
     try {
+      const inspectedFiles = await Promise.all(uploadedFiles.map((file) => inspectDutyFile(file.path)))
       const sessionId = Number(req.params.id)
       const redClass = req.session.user?.class_name
       const owner = await pool.query(`SELECT id FROM duty_sessions WHERE id = $1 AND red_class = $2 LIMIT 1`, [sessionId, redClass])
       if (!owner.rows[0]) throw dutyEvidenceError(404, "Không tìm thấy Phiếu trực.")
       await ensureSignedSnapshotAsync(sessionId)
       client = await pool.connect()
-      await client.query("BEGIN")
+      await beginFencedTransaction(client, currentGenerationEnvelope())
 
       const sessionResult = await client.query(
         `
@@ -3118,6 +3018,7 @@ router.post(
           ],
         )
         const image = imageResult.rows[0]
+        await registerDutyFile(client, inspectedFiles[index], "duty_evidence_image", image.id, currentGenerationEnvelope())
         images.push({ ...image, url: `/api/duty/evidence/${image.id}/file` })
       }
 
@@ -3173,7 +3074,7 @@ router.delete(
       const ownerImage = await pool.query(`SELECT image.session_id FROM duty_evidence_images image JOIN duty_sessions session ON session.id = image.session_id WHERE image.id = $1 AND session.red_class = $2 LIMIT 1`, [imageId, redClass])
       if (ownerImage.rows[0]) await ensureSignedSnapshotAsync(ownerImage.rows[0].session_id)
       client = await pool.connect()
-      await client.query("BEGIN")
+      await beginFencedTransaction(client, currentGenerationEnvelope())
 
       const imageResult = await client.query(
         `
@@ -3194,6 +3095,7 @@ router.delete(
       )
       if (closingResult.rows[0]) throw dutyEvidenceError(403, "Tuần đã được khóa.")
 
+      await enqueueDutyFileDeletion(client, "duty_evidence_image", imageId)
       await client.query(`DELETE FROM duty_evidence_images WHERE id = $1`, [imageId])
       await client.query(
         `INSERT INTO duty_revision_logs (session_id, action, created_at, actor_id, actor_role, metadata) VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
@@ -3213,7 +3115,6 @@ router.delete(
         `,
         [JSON.stringify({ status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus || null, new_status: statusResult?.nextStatus || null }), image.session_id, String(imageId)],
       )
-      removeDutyEvidenceFiles([{ filePath: image.file_path }])
       const currentSession = await pool.query(`SELECT status, signed_at FROM duty_sessions WHERE id = $1 LIMIT 1`, [image.session_id])
       res.json({ success: true, status: currentSession.rows[0]?.status || null, signed_at: currentSession.rows[0]?.signed_at || null, status_changed: Boolean(statusResult?.changed), previous_status: statusResult?.previousStatus || null, next_status: statusResult?.nextStatus || currentSession.rows[0]?.status || null })
     } catch (error) {
@@ -3252,7 +3153,7 @@ router.get("/evidence/:id/file", requireLogin, async (req, res) => {
     if (!fs.existsSync(diskPath)) throw dutyEvidenceError(404, "Tệp ảnh minh chứng không còn tồn tại.")
     res.type(image.mime_type)
     res.setHeader("Content-Disposition", `inline; filename*=UTF-8''${encodeURIComponent(image.file_name)}`)
-    res.sendFile(diskPath)
+    await sendFileWithDownloadLease(pool, res, diskPath)
   } catch (error) {
     res.status(error.status || 500).json({ error: error.message || "Không thể mở ảnh minh chứng." })
   }
@@ -3703,7 +3604,8 @@ router.post(
             return res.status(error.status || 400).json({ error: error.message })
           }
 
-          const proceedWithSignature = () => {
+          const proceedWithSignature = async () => {
+                const inspectedPhoto = req.file ? await inspectDutyFile(req.file.path) : null
                 const photoPath = req.file ? `/assets/duty-signatures/${req.file.filename}` : null
                 const method = signatureMethod({ signature, photo: req.file })
 
@@ -3714,11 +3616,18 @@ router.post(
                     VALUES(?,?,?,?,?,?,?)
                   `,
                   [session_id, photoPath, signature?.svg || null, signature?.width || null, signature?.height || null, method, time.now()],
-                  function onSignatureInserted(signatureErr) {
+                  async function onSignatureInserted(signatureErr) {
                     if (signatureErr) {
                       return res.status(500).json({ error: signatureErr.message })
                     }
                     const signatureId = this.lastID || null
+                    if (inspectedPhoto && signatureId) {
+                      try {
+                        await registerDutyFile(pool, inspectedPhoto, "duty_signature", signatureId, currentGenerationEnvelope())
+                      } catch (error) {
+                        return res.status(error.status || 500).json({ error: error.message })
+                      }
+                    }
 
                     computeViolationHash(session_id, (hashErr, hash) => {
                       if (hashErr) return res.status(500).json({ error: hashErr.message })

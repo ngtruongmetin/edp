@@ -12,7 +12,8 @@ import { formatDutyStatus, formatRevisionAction, formatRevisionDetails } from ".
 import { usePageTitle } from "../../utils/usePageTitle"
 import { useDutyOffline } from "../../offline/duty/DutyOfflineContext"
 import type { OfflineDutySession } from "../../offline/duty/types"
-import { totalDutyScore } from "../../utils/dutyViolations"
+import { dutyTotalScore } from "../../dutyCore"
+import { effectiveViolationScore } from "../../utils/dutyViolations"
 
 type Assignment = {
   red_class: string
@@ -47,7 +48,7 @@ type DutySessionListItem = {
 export default function CoDoDashboard() {
   usePageTitle("EDP | Cờ đỏ")
   const { user: authUser, isOffline } = useAuth()
-  const { repository, syncNow, offlineEnabled, status, retryFailed } = useDutyOffline()
+  const { repository, syncNow, offlineEnabled, status, retryFailed, discardQuarantinedQueue } = useDutyOffline()
 
   const [time, setTime] = useState("")
   const [date, setDate] = useState("")
@@ -194,8 +195,8 @@ export default function CoDoDashboard() {
         red_class: item.redClass,
         duty_class: item.dutyClass,
         status: item.status,
-        total_score: totalDutyScore(item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0), item.bonusPoints),
-        violation_score: item.violations.reduce((sum, violation) => sum + violation.score_delta * violation.quantity, 0),
+        total_score: dutyTotalScore(item.violations, item.bonusPoints),
+        violation_score: dutyTotalScore(item.violations, 0),
         bonus_points: item.bonusPoints,
       }))
     setMyWeekSessions(sessions)
@@ -212,6 +213,8 @@ export default function CoDoDashboard() {
       console.error(err)
       const msg = err instanceof Error && err.message === "OFFLINE_DATA_NOT_READY"
         ? "Thiết bị chưa sẵn sàng làm việc ngoại tuyến."
+        : err instanceof Error && err.message === "OFFLINE_GENERATION_UNAVAILABLE"
+          ? "Thiết bị chưa có generation an toàn. Hãy tải lại bootstrap trước khi tạo thao tác ngoại tuyến."
         : err instanceof Error && err.message === "OFFLINE_DUTY_DISABLED"
           ? "Chế độ ngoại tuyến đang tắt. Hãy kết nối mạng để đi trực trực tuyến."
           : err?.response?.data?.error || "Không thể bắt đầu ca trực"
@@ -276,12 +279,22 @@ export default function CoDoDashboard() {
       <Navbar />
 
       <div className="flex-1 max-w-md mx-auto w-full px-4 pt-4 pb-28 space-y-4">
-        {status.phase === "error" && status.lastError && (
-          <div role="alert" className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">
-            <p className="font-semibold">Phiếu chưa đồng bộ</p>
+        {["error", "maintenance", "stale", "quarantined"].includes(status.phase) && status.lastError && (
+          <div role="alert" className={`rounded-2xl border p-4 text-sm ${status.phase === "stale" || status.phase === "quarantined" ? "border-rose-200 bg-rose-50 text-rose-900" : status.phase === "maintenance" ? "border-amber-200 bg-amber-50 text-amber-900" : "border-slate-200 bg-slate-100 text-slate-800"}`}>
+            <p className="font-semibold">
+              {status.phase === "stale" ? "Hàng đợi năm học cũ đã cách ly" : status.phase === "quarantined" ? "Cần xử lý hàng đợi cũ" : status.phase === "maintenance" ? "Đang bảo trì" : "Phiếu chưa đồng bộ"}
+            </p>
             <p className="mt-1">{status.lastError}</p>
-            <p className="mt-1">Dữ liệu vẫn được giữ trên thiết bị. Hãy liên hệ quản trị viên để được hỗ trợ.</p>
-            <button type="button" onClick={() => void retryFailed()} className="mt-2 font-semibold underline">Thử đồng bộ lại</button>
+            {status.phase === "stale" || status.phase === "quarantined" ? (
+              <>
+                <p className="mt-1">Thao tác đã cách ly sẽ không được gửi lại hoặc đổi generation. Xóa hàng đợi này sẽ bỏ dữ liệu chưa đồng bộ trên thiết bị rồi tải bootstrap mới.</p>
+                <button type="button" onClick={() => void discardQuarantinedQueue()} className="mt-2 min-h-10 rounded-xl bg-rose-700 px-3 font-semibold text-white">Xóa hàng đợi cách ly và tải lại</button>
+              </>
+            ) : status.phase === "maintenance" ? (
+              <button type="button" onClick={() => void retryFailed()} className="mt-2 min-h-10 rounded-xl bg-amber-800 px-3 font-semibold text-white">Thử lại sau bảo trì</button>
+            ) : (
+              <button type="button" onClick={() => void retryFailed()} className="mt-2 font-semibold underline">Thử đồng bộ lại</button>
+            )}
           </div>
         )}
         <div className="overflow-hidden rounded-[28px] bg-gradient-to-br from-[#2e77df] via-[#2b6fd0] to-[#1f5fc0] text-white shadow-[0_18px_42px_rgba(30,64,175,0.28)]">
@@ -495,7 +508,7 @@ export default function CoDoDashboard() {
                 <div className="mt-3 max-h-[70vh] overflow-y-auto space-y-4 pb-2">
                   {(() => {
                     const vio = (detail.violations || []).reduce(
-                      (sum: number, v: any) => sum + Number(v.score_delta || 0) * Number(v.quantity || 0),
+                      (sum: number, v: any) => sum + effectiveViolationScore(v),
                       0,
                     )
                     const bonus = Number(detail.session?.bonus_points || 0)

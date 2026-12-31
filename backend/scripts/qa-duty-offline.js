@@ -7,6 +7,7 @@ const { loadEnv } = require("../config/env")
 loadEnv()
 
 const { pool } = require("../config/database")
+const { getActiveGenerationHeaders } = require("./qaGenerationEnvelope")
 
 const BASE_URL = process.env.QA_BASE_URL || "http://127.0.0.1:3000"
 const PASSWORD = process.env.CLASS_DEFAULT_PASSWORD || "Nt@12345"
@@ -15,6 +16,7 @@ const ADMIN_USERNAME = process.env.QA_ADMIN_USERNAME || process.env.SEED_ADMIN_U
 const ADMIN_PASSWORD = process.env.QA_ADMIN_PASSWORD || process.env.SEED_ADMIN_PASSWORD || "admin123"
 
 let cookie = ""
+let generationHeaders = {}
 let redClass = ""
 let dutyClass = ""
 let signatureDiskPath = ""
@@ -23,7 +25,7 @@ const clientIds = []
 const classIds = []
 
 async function request(method, path, body, rawBody = false) {
-  const headers = cookie ? { Cookie: cookie } : {}
+  const headers = { ...generationHeaders, ...(cookie ? { Cookie: cookie } : {}) }
   if (!rawBody) headers["Content-Type"] = "application/json"
   const response = await fetch(`${BASE_URL}${path}`, {
     method,
@@ -112,6 +114,7 @@ async function setupFixture() {
 }
 
 async function main() {
+  generationHeaders = await getActiveGenerationHeaders(pool)
   originalOfflineSetting = (await pool.query(`SELECT setting_value, description, updated_at, updated_by FROM system_settings WHERE setting_key='offline_duty_enabled' LIMIT 1`)).rows[0] || null
   await request("POST", "/api/auth/admin/login", { username: ADMIN_USERNAME, password: ADMIN_PASSWORD })
   await request("PUT", "/api/system-settings", { settings: { offline_duty_enabled: "1" } })

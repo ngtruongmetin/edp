@@ -1,5 +1,13 @@
 const { AsyncLocalStorage } = require("async_hooks")
 const { pool } = require("./config/database")
+const {
+  assertSchoolYearGeneration,
+  assertCurrentSchoolYearGeneration,
+  currentGenerationEnvelope,
+  currentRequestUsesServerGeneration,
+  withCurrentSchoolYearGenerationFence,
+  withSchoolYearGenerationFence,
+} = require("./utils/schoolYearGenerationFence")
 
 const contextStorage = new AsyncLocalStorage()
 
@@ -122,6 +130,19 @@ async function runQuery(sql, params = [], mode = "all") {
   const store = contextStorage.getStore()
 
   const operation = async () => {
+    const requestEnvelope = store?.envelope || currentGenerationEnvelope()
+    const isWrite = /^\s*(INSERT|UPDATE|DELETE|MERGE|TRUNCATE)\b/i.test(originalSql)
+    if (isWrite && requestEnvelope && !store?.client) {
+      if (currentRequestUsesServerGeneration()) {
+        return withCurrentSchoolYearGenerationFence(pool, (client) => client.query(text, params))
+      }
+      const result = await withSchoolYearGenerationFence(pool, {
+        school_year_id: requestEnvelope.school_year_id,
+        generation: requestEnvelope.generation,
+      }, (client) => client.query(text, params))
+      return result.response
+    }
+
     if (isBeginStatement(originalSql)) {
       if (!store) {
         throw new Error("BEGIN requires a database context")
@@ -130,7 +151,19 @@ async function runQuery(sql, params = [], mode = "all") {
         throw new Error("Transaction already active")
       }
       store.client = await pool.connect()
-      return store.client.query("BEGIN")
+      await store.client.query("BEGIN")
+      if (requestEnvelope) {
+        try {
+          if (currentRequestUsesServerGeneration()) await assertCurrentSchoolYearGeneration(store.client)
+          else await assertSchoolYearGeneration(store.client, requestEnvelope)
+        } catch (error) {
+          await store.client.query("ROLLBACK")
+          store.client.release()
+          store.client = null
+          throw error
+        }
+      }
+      return
     }
 
     const executor = store?.client || pool
@@ -217,6 +250,28 @@ function serialize(callback) {
 }
 
 async function withTransaction(fn) {
+  const requestEnvelope = currentGenerationEnvelope()
+  if (requestEnvelope) {
+    if (currentRequestUsesServerGeneration()) {
+      return withCurrentSchoolYearGenerationFence(pool, async (client) => {
+        const context = { queue: Promise.resolve(), client, envelope: requestEnvelope }
+        return contextStorage.run(context, fn)
+      })
+    }
+    const result = await withSchoolYearGenerationFence(pool, {
+      school_year_id: requestEnvelope.school_year_id,
+      generation: requestEnvelope.generation,
+    }, async (client) => {
+      const context = {
+        queue: Promise.resolve(),
+        client,
+        envelope: requestEnvelope,
+      }
+      return contextStorage.run(context, fn)
+    })
+    return result.response
+  }
+
   const client = await pool.connect()
   const context = {
     queue: Promise.resolve(),
